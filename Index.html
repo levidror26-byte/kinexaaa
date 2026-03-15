@@ -1,0 +1,2195 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>CoachAI — Coach de mouvement IA</title>
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.12/vision_bundle.mjs";
+
+// ════════════════════════════════════════════════════════════════════════
+// EXERCISE_CONFIGS  —  single source of truth for all 3 exercises
+// ════════════════════════════════════════════════════════════════════════
+/*
+  Each exercise config contains:
+  - meta        : display info
+  - calibration : what to measure during the 4-s standing still phase
+  - rep         : state-machine thresholds (adjusted later by calibration)
+  - errors      : rule definitions (level, weight, cooldown)
+  - scoringWeights : how to weight the 4 feature axes per exercise
+*/
+const EXERCISE_CONFIGS = {
+
+  squat: {
+    meta: { name:'Squat', icon:'🏋️', color:'#00FFB2',
+            grad:'linear-gradient(135deg,#00FFB2,#00C9FF)',
+            camera:"Vue de face — 2 m devant toi, hauteur hanches",
+            tip:"Pieds largeur épaules, genoux dans l'axe des orteils" },
+
+    // Which calibration baselines to capture
+    calibration: ['spineAngle','hipWidth','shoulderWidth','kneeAnkleOffset'],
+
+    rep: {
+      primaryAngle : 'leftKnee',      // angle to track for phase
+      descThresh   : 155,             // starts descending below this
+      bottomThresh : 105,             // bottom reached below this (adjusted by calib)
+      topThresh    : 160,             // rep complete above this
+      minBottomMs  : 150,             // must stay at bottom ≥ 150 ms (anti-bounce)
+      refractoryMs : 600,             // lock-out after rep validated
+      smoothWindow : 6,               // frames for angle smoothing
+    },
+
+    errors: [
+      // code, level, cooldownMs, priority, label
+      { code:'KNEE_VALGUS_L', level:'critical', cd:2500, pri:1,
+        label:"Genou gauche, pousse-le vers l'extérieur" },
+      { code:'KNEE_VALGUS_R', level:'critical', cd:2500, pri:1,
+        label:"Genou droit, pousse-le vers l'extérieur" },
+      { code:'FORWARD_LEAN',  level:'warning',  cd:3000, pri:2,
+        label:"Redresse le buste, garde la poitrine haute" },
+      { code:'DEPTH',         level:'info',     cd:2000, pri:3,
+        label:"Descends encore, vise le parallèle" },
+      { code:'BACK_ROUND',    level:'warning',  cd:3500, pri:2,
+        label:"Dos droit, contracte tes abdominaux" },
+      { code:'HEEL_RISE',     level:'warning',  cd:3000, pri:2,
+        label:"Talons au sol, push dans tes talons" },
+    ],
+
+    scoringWeights: { control:0.25, stability:0.30, depth:0.30, posture:0.15 },
+  },
+
+  pushup: {
+    meta: { name:'Pompes', icon:'💪', color:'#00C9FF',
+            grad:'linear-gradient(135deg,#00C9FF,#0090cc)',
+            camera:"Vue de côté — 1.5 m sur le côté, hauteur taille",
+            tip:"Corps en ligne droite, coudes à 45°" },
+
+    calibration: ['bodyLineAngle','shoulderHipAnkleOffset'],
+
+    rep: {
+      primaryAngle : 'leftElbow',
+      descThresh   : 155,
+      bottomThresh : 90,
+      topThresh    : 158,
+      minBottomMs  : 120,
+      refractoryMs : 500,
+      smoothWindow : 5,
+    },
+
+    errors: [
+      { code:'HIP_SAG',    level:'critical', cd:2000, pri:1,
+        label:"Remonte les hanches, contracte le ventre" },
+      { code:'HIP_HIGH',   level:'warning',  cd:2500, pri:2,
+        label:"Baisse les hanches, aligne ton corps" },
+      { code:'RANGE',      level:'info',     cd:1800, pri:3,
+        label:"Descends plus bas, poitrine vers le sol" },
+      { code:'NECK_FORWARD',level:'info',    cd:4000, pri:4,
+        label:"Regarde le sol devant toi, pas en avant" },
+    ],
+
+    scoringWeights: { control:0.30, stability:0.35, depth:0.20, posture:0.15 },
+  },
+
+  lunge: {
+    meta: { name:'Fentes', icon:'🦵', color:'#FF8C42',
+            grad:'linear-gradient(135deg,#FF8C42,#cc5e1a)',
+            camera:"Vue de face — 2 m devant toi, hauteur hanches",
+            tip:"Buste vertical, genou avant dans l'axe du pied" },
+
+    calibration: ['spineAngle','hipWidth','kneeAnkleOffset'],
+
+    rep: {
+      primaryAngle : 'leftKnee',
+      descThresh   : 155,
+      bottomThresh : 100,
+      topThresh    : 160,
+      minBottomMs  : 150,
+      refractoryMs : 650,
+      smoothWindow : 6,
+    },
+
+    errors: [
+      { code:'KNEE_CAVE_L',  level:'critical', cd:2500, pri:1,
+        label:"Genou avant, pousse-le vers l'extérieur" },
+      { code:'KNEE_FORWARD', level:'warning',  cd:2500, pri:2,
+        label:"Recule un peu, ton genou dépasse les orteils" },
+      { code:'TRUNK_LEAN',   level:'warning',  cd:3000, pri:2,
+        label:"Buste droit, regarde devant toi" },
+      { code:'DEPTH_LUNGE',  level:'info',     cd:2000, pri:3,
+        label:"Descends encore, genou arrière vers le sol" },
+    ],
+
+    scoringWeights: { control:0.25, stability:0.35, depth:0.25, posture:0.15 },
+  },
+};
+
+// ════════════════════════════════════════════════════════════════════════
+// GLOBAL SESSION STATE
+// ════════════════════════════════════════════════════════════════════════
+window.S = {
+  exercise      : null,
+  sessionActive : false,
+  calibrated    : false,
+  calibration   : {},          // set by calibrationEngine
+  repCount      : 0,
+  formScore     : 100,
+  riskScore     : 0,
+  setReps       : [],          // [{repScore, featuresSummary, topErrors, timestamp}]
+  timeline      : [],          // [{time, type, label, score, errors}]
+  currentRepErrors : [],
+  riskEvents    : [],          // [{code, level, frameCount}]
+
+  // Pose pipeline internals
+  lastVideoTime    : -1,
+  animFrameId      : null,
+  avgFps           : 0,
+  fpsHistory       : [],
+  avgConfidence    : 0,
+  confHistory      : [],
+  lastFrameTs      : 0,
+  gpuFailed        : false,
+
+  // Rep engine
+  repPhase         : 'waiting',   // waiting | down | bottom | up
+  bottomEnteredAt  : 0,
+  lastRepAt        : 0,
+  minAngleSeen     : 999,
+
+  // Kinematics state
+  prevAngles       : {},
+  prevFeatTs       : 0,
+  angleHistory     : [],          // ring buffer for smoothing
+  descentAngles    : [],          // angles collected during descent for stability
+  kneeXHistory     : [],          // for kneeStability during descent
+  spineHistory     : [],          // for trunkStability
+
+  // Recording
+  mediaRecorder    : null,
+  recordedChunks   : [],
+  recordedBlob     : null,
+  recordedUrl      : null,
+  timerInterval    : null,
+  sessionDuration  : 0,
+  sessionStart     : 0,
+
+  // UI state
+  skeletonVisible  : true,
+  voiceEnabled     : true,
+};
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 1 — posePipeline
+// Handles: MediaPipe init, camera, composite canvas, detection loop, FPS cap
+// ════════════════════════════════════════════════════════════════════════
+const posePipeline = (() => {
+  let landmarker = null;
+
+  const video      = document.getElementById('video');
+  const liveC      = document.getElementById('liveOverlay');
+  const liveCtx    = liveC.getContext('2d');
+  const compC      = document.createElement('canvas');   // recorded canvas
+  const compCtx    = compC.getContext('2d');
+
+  const TARGET_FPS = 30;
+  const FRAME_MS   = 1000 / TARGET_FPS;
+  let lastDrawTs   = 0;
+
+  // ── Init MediaPipe with GPU, CPU fallback
+  async function init() {
+    setStatus('Chargement du modèle IA...', 'loading');
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.12/wasm"
+    );
+
+    const makeDetector = async (delegate) =>
+      PoseLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+          delegate,
+        },
+        runningMode: 'VIDEO', numPoses: 1,
+        minPoseDetectionConfidence : 0.50,
+        minPosePresenceConfidence  : 0.50,
+        minTrackingConfidence      : 0.50,
+      });
+
+    try {
+      landmarker = await makeDetector('GPU');
+    } catch(e) {
+      console.warn('GPU delegate failed, falling back to CPU');
+      S.gpuFailed = true;
+      landmarker  = await makeDetector('CPU');
+    }
+
+    setStatus('Prêt ✓', 'ok');
+    document.getElementById('loadingOverlay').style.display = 'none';
+    document.getElementById('homeScreen').style.display = 'flex';
+  }
+
+  // ── Start camera + recording
+  async function startCamera() {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode:{ideal:'user'}, width:{ideal:1280}, height:{ideal:720} },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await new Promise(res => { video.onloadeddata = res; });
+    liveC.width  = compC.width  = video.videoWidth;
+    liveC.height = compC.height = video.videoHeight;
+    await video.play();
+    _startRecording();
+    _startLoop();
+  }
+
+  // ── MediaRecorder on composite canvas
+  function _startRecording() {
+    S.recordedChunks = []; S.recordedBlob = null;
+    if (S.recordedUrl) { URL.revokeObjectURL(S.recordedUrl); S.recordedUrl = null; }
+    const mime = ['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm','video/mp4']
+      .find(t => MediaRecorder.isTypeSupported(t)) || '';
+    const stream = compC.captureStream(25);
+    try   { S.mediaRecorder = new MediaRecorder(stream, { mimeType:mime, videoBitsPerSecond:2_500_000 }); }
+    catch { S.mediaRecorder = new MediaRecorder(stream); }
+    S.mediaRecorder.ondataavailable = e => { if (e.data?.size > 0) S.recordedChunks.push(e.data); };
+    S.mediaRecorder.start(100);
+  }
+
+  function stopRecording() {
+    return new Promise(resolve => {
+      if (!S.mediaRecorder || S.mediaRecorder.state === 'inactive') { resolve(); return; }
+      S.mediaRecorder.onstop = () => {
+        const mime = S.mediaRecorder.mimeType || 'video/webm';
+        S.recordedBlob = new Blob(S.recordedChunks, { type: mime });
+        S.recordedUrl  = URL.createObjectURL(S.recordedBlob);
+        resolve();
+      };
+      S.mediaRecorder.stop();
+    });
+  }
+
+  function stopCamera() {
+    if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+  }
+
+  // ── Main detection loop
+  function _startLoop() {
+    function loop(now) {
+      S.animFrameId = requestAnimationFrame(loop);
+      if (video.readyState < 2) return;
+
+      // FPS cap: skip frame if too soon
+      if (now - lastDrawTs < FRAME_MS) {
+        // Still composite camera to record canvas every frame
+        _drawCameraToComp();
+        return;
+      }
+      lastDrawTs = now;
+
+      // FPS tracking
+      if (S.lastFrameTs > 0) {
+        const fps = 1000 / (now - S.lastFrameTs);
+        S.fpsHistory.push(fps);
+        if (S.fpsHistory.length > 30) S.fpsHistory.shift();
+        S.avgFps = S.fpsHistory.reduce((a,b) => a+b, 0) / S.fpsHistory.length;
+      }
+      S.lastFrameTs = now;
+
+      // Skip detection if videoTime didn't advance (paused tab)
+      const vt = video.currentTime;
+      if (vt === S.lastVideoTime) return;
+      S.lastVideoTime = vt;
+
+      // Run pose detection
+      const result = landmarker.detectForVideo(video, performance.now());
+
+      // Draw mirrored camera to composite canvas
+      _drawCameraToComp();
+      liveCtx.clearRect(0, 0, liveC.width, liveC.height);
+
+
+      if (!result.landmarks?.length) {
+        _updateConfidence(0);
+        return;
+      }
+
+      const lm = result.landmarks[0];
+
+      // Confidence gating: mean visibility of 8 key landmarks
+      const conf = [11,12,23,24,25,26,27,28]
+        .reduce((s,i) => s + (lm[i]?.visibility||0), 0) / 8;
+      _updateConfidence(conf);
+
+      // Always draw skeleton immediately — no conditions
+      const errCodes = S.currentRepErrors.map(e => e.code);
+      _skelDraw(lm, liveCtx, liveC.width, liveC.height, errCodes);
+
+      // Gate deeper analysis
+      if (conf < 0.45 || !S.sessionActive) return;
+
+      // Calibration phase
+      if (!S.calibrated && S.calibrating) {
+        calibrationEngine.collectFrame(lm);
+        return;
+      }
+
+      // Live analysis (post-calibration)
+      if (S.calibrated) {
+        const features = kinematics.compute(lm, S.exercise);
+        const errors = errorEngine.evaluate(features, S.exercise, lm);
+        repEngine.update(features, S.exercise);
+        _skelDraw(lm, compCtx, compC.width, compC.height, errCodes);
+        if (window._drawHUD) window._drawHUD(compCtx, compC.width, compC.height);
+        if (errors.length > 0) feedbackEngine.show(errors[0]);
+        else feedbackEngine.hide();
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+
+  function _drawCameraToComp() {
+    if (video.readyState < 2) return;
+    compCtx.save();
+    compCtx.scale(-1, 1);
+    compCtx.drawImage(video, -compC.width, 0, compC.width, compC.height);
+    compCtx.restore();
+  }
+
+  function _updateConfidence(c) {
+    S.confHistory.push(c);
+    if (S.confHistory.length > 30) S.confHistory.shift();
+    S.avgConfidence = S.confHistory.reduce((a,b) => a+b, 0) / S.confHistory.length;
+    ui.updateConfBar(c);
+  }
+
+  // Skeleton draw — lives inside posePipeline to avoid any scoping issues
+  const _CONN = [[11,13],[13,15],[12,14],[14,16],[11,12],[11,23],[12,24],
+                 [23,24],[23,25],[25,27],[24,26],[26,28],[27,29],[28,30],[29,31],[30,32]];
+  function _skelDraw(lm, ctx, w, h, errCodes) {
+    const ERR_MAP = {
+      KNEE_VALGUS_L:[25,27], KNEE_VALGUS_R:[26,28], FORWARD_LEAN:[11,12,23,24],
+      DEPTH:[23,24,25,26], BACK_ROUND:[11,12,23,24],
+      HIP_SAG:[23,24], HIP_HIGH:[23,24], RANGE:[13,14,15,16],
+      KNEE_CAVE_L:[25,27], KNEE_FORWARD:[25,31], TRUNK_LEAN:[11,12,23,24], DEPTH_LUNGE:[23,24,25,26], HEEL_RISE:[27,28,29,31], HEEL_RISE:[29,31], HEEL_RISE:[29,31],
+    };
+    const errSet = new Set((errCodes||[]).flatMap(c => ERR_MAP[c]||[]));
+    ctx.lineCap = 'round';
+    for (const [a,b] of _CONN) {
+      const pa=lm[a], pb=lm[b];
+      if (!pa||!pb||(pa.visibility||0)<0.3||(pb.visibility||0)<0.3) continue;
+      const ie = errSet.has(a)||errSet.has(b);
+      ctx.strokeStyle = ie ? 'rgba(255,59,92,0.95)' : 'rgba(0,255,178,0.85)';
+      ctx.lineWidth = ie ? 5 : 3;
+      ctx.beginPath(); ctx.moveTo(pa.x*w, pa.y*h); ctx.lineTo(pb.x*w, pb.y*h); ctx.stroke();
+    }
+    for (const i of [0,11,12,13,14,15,16,23,24,25,26,27,28]) {
+      const p=lm[i]; if(!p||(p.visibility||0)<0.3) continue;
+      const x=p.x*w, y=p.y*h, ie=errSet.has(i);
+      if(ie){ctx.beginPath();ctx.arc(x,y,14,0,Math.PI*2);ctx.strokeStyle='rgba(255,59,92,0.4)';ctx.lineWidth=2;ctx.stroke();}
+      ctx.beginPath();ctx.arc(x,y,7,0,Math.PI*2);ctx.fillStyle=ie?'#FF3B5C':'#00FFB2';ctx.fill();
+      ctx.beginPath();ctx.arc(x,y,3,0,Math.PI*2);ctx.fillStyle='white';ctx.fill();
+    }
+  }
+
+  return { init, startCamera, stopCamera, stopRecording, skelDraw: _skelDraw,
+           get liveCtx(){ return liveCtx; },
+           get compCtx(){ return compCtx; },
+           get compC()  { return compC;   } };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 2 — kinematics
+// Computes angles, angular velocity, stability metrics, depth proxy
+// ════════════════════════════════════════════════════════════════════════
+const kinematics = (() => {
+
+  // ── Geometric helpers
+  function angle3(a, b, c) {
+    if (!a || !b || !c) return 180;
+    const ab = { x:a.x-b.x, y:a.y-b.y }, cb = { x:c.x-b.x, y:c.y-b.y };
+    const dot = ab.x*cb.x + ab.y*cb.y;
+    const mag = Math.sqrt((ab.x**2+ab.y**2)*(cb.x**2+cb.y**2));
+    return Math.acos(Math.max(-1, Math.min(1, dot/(mag||1)))) * 180/Math.PI;
+  }
+
+  function variance(arr) {
+    if (arr.length < 2) return 0;
+    const mean = arr.reduce((a,b) => a+b, 0) / arr.length;
+    return arr.reduce((s,v) => s + (v-mean)**2, 0) / arr.length;
+  }
+
+  // ── Smooth an angle history with configurable window
+  function smooth(history, raw, windowSize) {
+    history.push(raw);
+    if (history.length > windowSize) history.shift();
+    return history.reduce((a,b) => a+b, 0) / history.length;
+  }
+
+  // ── Compute all raw angles from landmarks
+  function rawAngles(lm) {
+    const sh = { x:((lm[11]?.x||0)+(lm[12]?.x||0))/2, y:((lm[11]?.y||0)+(lm[12]?.y||0))/2 };
+    const hp = { x:((lm[23]?.x||0)+(lm[24]?.x||0))/2, y:((lm[23]?.y||0)+(lm[24]?.y||0))/2 };
+    return {
+      leftKnee   : angle3(lm[23], lm[25], lm[27]),
+      rightKnee  : angle3(lm[24], lm[26], lm[28]),
+      leftHip    : angle3(lm[11], lm[23], lm[25]),
+      rightHip   : angle3(lm[12], lm[24], lm[26]),
+      leftElbow  : angle3(lm[11], lm[13], lm[15]),
+      rightElbow : angle3(lm[12], lm[14], lm[16]),
+      // spineAngle: blend Z (if available from Full model) + X lateral lean
+      // Heavy smoothing (15-frame window) applied in compute() to kill Z noise
+      spineAngle : (() => {
+        const shZ = ((lm[11]?.z||0)+(lm[12]?.z||0))/2;
+        const hpZ = ((lm[23]?.z||0)+(lm[24]?.z||0))/2;
+        const hasZ = (Math.abs(shZ) + Math.abs(hpZ)) > 0.005;
+        if (hasZ) {
+          const zAngle  = Math.abs(Math.atan2(hpZ - shZ, Math.max(0.01, hp.y - sh.y)) * 180/Math.PI);
+          const xAngle  = Math.abs(Math.atan2(hp.x - sh.x, Math.max(0.01, hp.y - sh.y)) * 180/Math.PI);
+          return zAngle * 0.6 + xAngle * 0.4;   // blend: Z is noisier, weigh it less
+        }
+        return Math.abs(Math.atan2(hp.x-sh.x, Math.max(0.01, hp.y-sh.y))*180/Math.PI);
+      })(),
+    };
+  }
+
+  // ── Main compute — called each detected frame
+  function compute(lm, exerciseId) {
+    const cfg = EXERCISE_CONFIGS[exerciseId];
+    const now  = performance.now();
+    const dt   = (now - S.prevFeatTs) || 16;   // ms between frames
+    S.prevFeatTs = now;
+
+    const raw = rawAngles(lm);
+
+    // Smooth angles — spine uses larger window to kill Z noise
+    const win = cfg.rep.smoothWindow;
+    const smoothed = {};
+    for (const [k,v] of Object.entries(raw)) {
+      if (!S.angleHistory[k]) S.angleHistory[k] = [];
+      const w = (k === 'spineAngle') ? Math.max(win, 15) : win;
+      smoothed[k] = smooth(S.angleHistory[k], v, w);
+    }
+
+    // Angular velocity (deg/s) on primary angle
+    const primary = cfg.rep.primaryAngle;
+    const prevPrim = S.prevAngles[primary] ?? smoothed[primary];
+    const angularVelocity = (smoothed[primary] - prevPrim) / (dt/1000);  // deg/s
+    S.prevAngles = { ...smoothed };
+
+    // Collect descent angles for stability metrics
+    if (S.repPhase === 'down' || S.repPhase === 'bottom') {
+      S.descentAngles.push(smoothed[primary]);
+      S.kneeXHistory.push((lm[25]?.x||0) - (lm[27]?.x||0));  // knee-ankle X drift L
+      S.spineHistory.push(smoothed.spineAngle);
+    } else {
+      // Reset on new rep cycle
+      if (S.repPhase === 'waiting') {
+        S.descentAngles = [];
+        S.kneeXHistory  = [];
+        S.spineHistory  = [];
+      }
+    }
+
+    // Stability metrics
+    const kneeStability   = variance(S.kneeXHistory);    // low = stable
+    const trunkStability  = variance(S.spineHistory);
+
+    // Depth proxy: normalized [0–1], 1 = full depth
+    let depthProxy = 0;
+    if (exerciseId === 'squat' || exerciseId === 'lunge') {
+      const bottomTh = calibrationEngine.adjustedThreshold(exerciseId, 'bottomThresh');
+      const topTh    = cfg.rep.descThresh;
+      depthProxy     = Math.max(0, Math.min(1, (topTh - smoothed.leftKnee)/(topTh - bottomTh)));
+    } else if (exerciseId === 'pushup') {
+      const bottomTh = calibrationEngine.adjustedThreshold(exerciseId, 'bottomThresh');
+      depthProxy     = Math.max(0, Math.min(1, (cfg.rep.descThresh - smoothed.leftElbow)/(cfg.rep.descThresh - bottomTh)));
+    }
+
+    // Landmark shortcuts used by error rules
+    const lmMeta = {
+      lKneeX   : lm[25]?.x ?? 0,
+      lAnkleX  : lm[27]?.x ?? 0,
+      rKneeX   : lm[26]?.x ?? 0,
+      rAnkleX  : lm[28]?.x ?? 0,
+      hipY     : ((lm[23]?.y||0)+(lm[24]?.y||0))/2,
+      shoulderY: ((lm[11]?.y||0)+(lm[12]?.y||0))/2,
+      ankleY   : ((lm[27]?.y||0)+(lm[28]?.y||0))/2,
+      noseX    : lm[0]?.x ?? 0,
+      noseY    : lm[0]?.y ?? 0,
+      lToeX    : lm[31]?.x ?? 0,
+    };
+
+    return {
+      angles     : smoothed,
+      raw,
+      angularVelocity,
+      kneeStability,
+      trunkStability,
+      depthProxy,
+      lmMeta,
+      dt,
+    };
+  }
+
+  return { compute, rawAngles, variance };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 3 — calibrationEngine
+// Collects 4 s of still frames, computes user baselines, adjusts thresholds
+// ════════════════════════════════════════════════════════════════════════
+const calibrationEngine = (() => {
+  const DURATION_MS = 4000;
+  let frames = [];
+  let startedAt = 0;
+
+  function start() {
+    frames     = [];
+    startedAt  = performance.now();
+    S.calibrating = true;
+    S.calibrated  = false;
+    S.calibration = {};
+    // Safety timeout: if confidence stays low for 8s, force-finalize with defaults
+    setTimeout(() => {
+      if (S.calibrating && !S.calibrated) {
+        console.warn('[CoachAI] Calibration timeout — using defaults');
+        if (frames.length < 3) {
+          // No frames at all — inject neutral defaults
+          frames = Array(10).fill({
+            spineAngle:5, leftKnee:170, hipWidth:0.18, shoulderWidth:0.22,
+            kneeAnkleOffsetL:0.02, bodyLineY:0.5, hipY:0.55, shoulderY:0.35, ankleY:0.85
+          });
+        }
+        _finalize();
+      }
+    }, 8000);
+  }
+
+  // Called each frame during calibration phase
+  function collectFrame(lm) {
+    const elapsed = performance.now() - startedAt;
+    const pct = Math.min(1, elapsed / DURATION_MS);
+    ui.updateCalibBar(pct);
+
+    // Sample angles
+    const a = kinematics.rawAngles(lm);
+    frames.push({
+      spineAngle        : a.spineAngle,
+      leftKnee          : a.leftKnee,
+      hipWidth          : Math.abs((lm[23]?.x||0)-(lm[24]?.x||0)),
+      shoulderWidth     : Math.abs((lm[11]?.x||0)-(lm[12]?.x||0)),
+      kneeAnkleOffsetL  : (lm[25]?.x||0)-(lm[27]?.x||0),
+      bodyLineY         : ((lm[11]?.y||0)+(lm[12]?.y||0)+(lm[23]?.y||0)+(lm[24]?.y||0)+(lm[27]?.y||0)+(lm[28]?.y||0))/6,
+      hipY              : ((lm[23]?.y||0)+(lm[24]?.y||0))/2,
+      shoulderY         : ((lm[11]?.y||0)+(lm[12]?.y||0))/2,
+      ankleY            : ((lm[27]?.y||0)+(lm[28]?.y||0))/2,
+    });
+
+    if (elapsed >= DURATION_MS) _finalize();
+  }
+
+  function _avg(key) {
+    return frames.reduce((s,f) => s + f[key], 0) / frames.length;
+  }
+
+  function _finalize() {
+    S.calibrating = false;
+    S.calibrated  = true;
+
+    const exId  = S.exercise;
+    const cfg   = EXERCISE_CONFIGS[exId];
+
+    // Compute baseline averages
+    S.calibration = {
+      spineAngleBase      : _avg('spineAngle'),
+      hipWidth            : _avg('hipWidth'),
+      shoulderWidth       : _avg('shoulderWidth'),
+      kneeAnkleOffsetL    : _avg('kneeAnkleOffsetL'),
+      standingKneeAngle   : _avg('leftKnee'),
+      hipY                : _avg('hipY'),
+      shoulderY           : _avg('shoulderY'),
+      ankleY              : _avg('ankleY'),
+      bodyLineSlope       : (() => {
+        // For pushups: compute expected hip Y from shoulder-ankle line
+        const shY = _avg('shoulderY'), ankY = _avg('ankleY');
+        return (ankY - shY);   // delta Y shoulder→ankle (normalized)
+      })(),
+    };
+
+    // Adjust per-exercise thresholds based on calibration
+    // (stored in S.calibration.adjusted)
+    S.calibration.adjusted = {};
+
+    if (exId === 'squat' || exId === 'lunge') {
+      // If user is tall/flexible, bottom threshold may need to go lower
+      const standAngle = S.calibration.standingKneeAngle;
+      // bottomThresh: default minus offset if user starts with very straight legs
+      const offset = Math.max(0, standAngle - 170) * 0.3;
+      S.calibration.adjusted.bottomThresh = cfg.rep.bottomThresh - offset;
+      // Valgus threshold: based on natural knee-ankle offset at standing
+      S.calibration.adjusted.valgusThresh = Math.abs(S.calibration.kneeAnkleOffsetL) + 0.06;
+    }
+
+    if (exId === 'pushup') {
+      // Expected hip Y during push-up = shoulder Y + 50% of body line delta
+      S.calibration.adjusted.expectedHipOffset = S.calibration.bodyLineSlope * 0.50;
+      S.calibration.adjusted.hipSagThresh      = 0.065;
+      S.calibration.adjusted.hipHighThresh     = 0.065;
+    }
+
+    ui.showCalibDone();
+  }
+
+  // Returns calibration-adjusted threshold, or default from config
+  function adjustedThreshold(exId, key) {
+    return S.calibration.adjusted?.[key] ?? EXERCISE_CONFIGS[exId].rep[key];
+  }
+
+  return { start, collectFrame, adjustedThreshold };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 4 — repEngine
+// State machine per exercise with velocity gating, min-bottom-time, refractory
+// ════════════════════════════════════════════════════════════════════════
+const repEngine = (() => {
+
+  function update(features, exId) {
+    const cfg  = EXERCISE_CONFIGS[exId].rep;
+    // Use BOTH legs — take the more flexed (lower) angle to handle any camera side
+    const angL = features.angles[cfg.primaryAngle];
+    const angR = features.angles[cfg.primaryAngle.replace('left','right').replace('Left','Right')];
+    const ang  = Math.min(angL, angR ?? 999);
+    const vel  = features.angularVelocity;
+    const now  = performance.now();
+
+    // Refractory: ignore reps too close together
+    if (now - S.lastRepAt < cfg.refractoryMs) return;
+
+    switch (S.repPhase) {
+      case 'waiting':
+        if (ang < cfg.descThresh) {
+          S.repPhase      = 'down';
+          S.minAngleSeen  = ang;
+          S.descentStart  = ang;   // record angle at descent start
+        }
+        break;
+
+      case 'down':
+        S.minAngleSeen = Math.min(S.minAngleSeen, ang);
+        if (ang < calibrationEngine.adjustedThreshold(exId, 'bottomThresh')) {
+          S.repPhase      = 'bottom';
+          S.bottomEnteredAt = now;
+        }
+        break;
+
+      case 'bottom':
+        S.minAngleSeen = Math.min(S.minAngleSeen, ang);
+        // Must stay at bottom at least minBottomMs (anti micro-bounce)
+        const dwellOk = (now - S.bottomEnteredAt) >= cfg.minBottomMs;
+        // Start rising (positive velocity or angle clearly increasing)
+        if (dwellOk && ang > S.minAngleSeen + 12) {
+          S.repPhase = 'up';
+        }
+        break;
+
+      case 'up':
+        if (ang > cfg.topThresh) {
+          // ── REP VALIDATED — only if real descent (≥25°) ──
+          const descentDepth = (S.descentStart || cfg.topThresh) - S.minAngleSeen;
+          if (descentDepth >= 25) {
+            S.repPhase   = 'waiting';
+            S.lastRepAt  = now;
+            S.repCount++;
+            _onRepComplete(features, exId);
+          } else {
+            // Fake rep (hesitation) — silently reset
+            S.repPhase = 'waiting';
+          }
+          S.minAngleSeen = 999;
+          S.descentStart = null;
+        }
+        // If angle drops again before completing, back to down
+        if (ang < cfg.descThresh - 20) {
+          S.repPhase = 'down';
+        }
+        break;
+    }
+  }
+
+  function _onRepComplete(features, exId) {
+    const errors = [...S.currentRepErrors];
+    const repScore = scoringEngine.scoreRep(features, errors, exId);
+    const elapsed  = (performance.now() - S.sessionStart) / 1000;
+
+    // Feature summary for logging
+    const summary = {
+      depthProxy    : +features.depthProxy.toFixed(3),
+      kneeStability : +features.kneeStability.toFixed(4),
+      trunkStability: +features.trunkStability.toFixed(4),
+      spineAngle    : +features.angles.spineAngle.toFixed(1),
+      angVelocity   : +features.angularVelocity.toFixed(1),
+    };
+
+    S.setReps.push({
+      repIndex       : S.repCount,
+      repScore,
+      featuresSummary: summary,
+      topErrors      : errors.slice(0,2).map(e=>e.code),
+      timestamp      : elapsed,
+    });
+
+    S.timeline.push({
+      time   : elapsed,
+      type   : repScore >= 70 ? 'good' : 'error',
+      score  : repScore,
+      rep    : S.repCount,
+      errors,
+      label  : repScore >= 70
+        ? `Rep ${S.repCount} ✓  (${repScore} pts)`
+        : `Rep ${S.repCount} — ${errors[0]?.label?.replace(/^[⚠️💡⚡]\s*/,'')||'à corriger'}`,
+    });
+
+    S.currentRepErrors = [];
+    ui.updateRepCount(S.repCount);
+    ui.updateScore(repScore);
+    S.formScore = repScore;
+
+    // Fatigue detection: if last 3 reps all declining
+    if (S.setReps.length >= 3) {
+      const last3 = S.setReps.slice(-3).map(r => r.repScore);
+      const declining = last3[0] > last3[1] && last3[1] > last3[2];
+      const drop = last3[0] - last3[2];
+      if (declining && drop >= 12) {
+        feedbackEngine.speak("Tu commences à fatiguer, reste concentré sur ta technique.", 2);
+      }
+    }
+
+    // Positive feedback on excellent rep
+    if (repScore >= 85 && errors.length === 0) {
+      const positifs = ['Bien !', 'Parfait.', 'Bonne rep.', 'Excellente technique.', "C'est ça !"];
+      feedbackEngine.speak(positifs[Math.floor(Math.random()*positifs.length)], 2);
+    }
+    // Milestone every 5 reps
+    if (S.repCount % 5 === 0) {
+      const encouragements = [
+        `${S.repCount} répétitions. Bien, continue comme ça.`,
+        `${S.repCount}. Tu tiens le rythme, bien joué.`,
+        `${S.repCount} répétitions. Reste concentré, bonne technique.`,
+      ];
+      feedbackEngine.speak(encouragements[Math.floor(Math.random()*encouragements.length)], 1);
+    }
+  }
+
+  function reset() {
+    S.repPhase    = 'waiting';
+    S.minAngleSeen = 999;
+    S.bottomEnteredAt = 0;
+    S.lastRepAt   = 0;
+  }
+
+  return { update, reset };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 5 — errorEngine
+// Rule evaluation per exercise using features + calibration + cooldown
+// ════════════════════════════════════════════════════════════════════════
+const errorEngine = (() => {
+  const cooldowns = {};   // code -> lastTriggeredAt (ms)
+
+  // Evaluate all rules for current exercise, return sorted errors (by priority)
+  function evaluate(features, exId, lm) {
+    const { angles, lmMeta, kneeStability, trunkStability } = features;
+    const calib = S.calibration;
+    const now   = performance.now();
+    const rules = EXERCISE_CONFIGS[exId].errors;
+    const triggered = [];
+
+    function check(code, condition) {
+      if (!condition) return;
+      const rule = rules.find(r => r.code === code);
+      if (!rule) return;
+      if (now - (cooldowns[code]||0) < rule.cd) return;
+      cooldowns[code] = now;
+      triggered.push(rule);
+      // Accumulate on current rep
+      if (!S.currentRepErrors.find(e => e.code === code)) {
+        S.currentRepErrors.push(rule);
+      }
+      // Risk tracking for critical errors
+      if (rule.level === 'critical') {
+        S.riskEvents.push({ code, level:rule.level, ts:now });
+      }
+    }
+
+    if (exId === 'squat') _squat(angles, lmMeta, kneeStability, trunkStability, calib, check, features);
+    if (exId === 'pushup') _pushup(angles, lmMeta, trunkStability, calib, check);
+    if (exId === 'lunge')  _lunge(angles, lmMeta, kneeStability, trunkStability, calib, check, features);
+
+    // Sort by priority (lower number = higher priority)
+    triggered.sort((a,b) => a.pri - b.pri);
+    return triggered;
+  }
+
+  function _squat(ang, lm, kStab, tStab, calib, check, features={depthProxy:0}) {
+    const valgusThresh = calib.adjusted?.valgusThresh ?? 0.07;
+    const spineBase    = calib.spineAngleBase ?? 5;
+
+    // Knee valgus: knee drifts inward relative to ankle + unstable trajectory
+    // Use calibrated valgus threshold + stability confirmation
+    check('KNEE_VALGUS_L',
+      lm.lKneeX > lm.lAnkleX + valgusThresh &&
+      ang.leftKnee < 145 &&
+      kStab > 0.0008          // trajectory instability confirms (not just one frame)
+    );
+    check('KNEE_VALGUS_R',
+      lm.rKneeX < lm.rAnkleX - valgusThresh &&
+      ang.rightKnee < 145
+    );
+
+    // Forward lean: spine angle relative to calibrated baseline
+    // Only trigger during squat (not at top where some lean is normal)
+    check('FORWARD_LEAN',
+      ang.spineAngle > spineBase + 28 &&
+      ang.leftKnee < 135
+    );
+
+    // Depth: only fire at bottom AND depth proxy confirms shallow
+    check('DEPTH',
+      S.repPhase === 'bottom' &&
+      features.depthProxy < 0.55 &&
+      ang.leftKnee > 95   // not already super deep
+    );
+
+    // Back rounding: high trunk instability + forward lean combo
+    check('BACK_ROUND',
+      tStab > 0.0012 &&
+      ang.spineAngle > spineBase + 18 &&
+      ang.leftKnee < 130
+    );
+
+    // Heel rise: ankle visibility drops significantly = heel coming off floor
+    // MediaPipe Full model gives better ankle/heel visibility scores
+    const lAnkleVis = lm[27]?.visibility ?? 1;
+    const rAnkleVis = lm[28]?.visibility ?? 1;
+    check('HEEL_RISE',
+      (lAnkleVis < 0.55 || rAnkleVis < 0.55) &&
+      ang.leftKnee < 130
+    );
+  }
+
+  function _pushup(ang, lm, tStab, calib, check) {
+    const expectedHipOffset = calib.adjusted?.expectedHipOffset ?? 0;
+    const expectedHipY      = lm.shoulderY + expectedHipOffset;
+    const hipSagThresh      = calib.adjusted?.hipSagThresh ?? 0.065;
+    const hipHighThresh     = calib.adjusted?.hipHighThresh ?? 0.065;
+
+    // Hip sag: hip drops below expected body line
+    check('HIP_SAG',
+      lm.hipY > expectedHipY + hipSagThresh &&
+      ang.leftElbow < 145
+    );
+
+    // Hips too high: hip above expected body line
+    check('HIP_HIGH',
+      lm.hipY < expectedHipY - hipHighThresh &&
+      ang.leftElbow < 150
+    );
+
+    // Range: elbow not going low enough at bottom
+    check('RANGE',
+      ang.leftElbow > 125 &&
+      S.repPhase === 'bottom'
+    );
+
+    // Neck forward: nose clearly ahead of shoulders (side view only)
+    check('NECK_FORWARD',
+      lm.noseX < lm.shoulderY - 0.08   // rough proxy (side camera)
+    );
+  }
+
+  function _lunge(ang, lm, kStab, tStab, calib, check, features={depthProxy:0}) {
+    const valgusThresh = calib.adjusted?.valgusThresh ?? 0.07;
+    const spineBase    = calib.spineAngleBase ?? 5;
+
+    // Knee cave: knee drifts inward (X drift + unstable)
+    check('KNEE_CAVE_L',
+      lm.lKneeX > lm.lAnkleX + valgusThresh &&
+      ang.leftKnee < 145 &&
+      kStab > 0.0006
+    );
+
+    // Knee too far forward: knee X past toe X
+    check('KNEE_FORWARD',
+      lm.lKneeX < lm.lToeX - 0.04 &&
+      ang.leftKnee < 135
+    );
+
+    // Trunk lean: spine angle above calibrated baseline significantly
+    check('TRUNK_LEAN',
+      ang.spineAngle > spineBase + 22 &&
+      ang.leftKnee < 140
+    );
+
+    // Depth: only fire at bottom with confirmed shallow proxy
+    check('DEPTH_LUNGE',
+      S.repPhase === 'bottom' &&
+      features.depthProxy < 0.55
+    );
+  }
+
+  function reset() {
+    Object.keys(cooldowns).forEach(k => delete cooldowns[k]);
+  }
+
+  return { evaluate, reset };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 6 — scoringEngine
+// Rep score = weighted mix of control, stability, depth, posture
+// Set score = weighted average + critical error penalty
+// Risk score = weighted count of critical events
+// ════════════════════════════════════════════════════════════════════════
+const scoringEngine = (() => {
+
+  function scoreRep(features, errors, exId) {
+    // Base: 100 pts. Deduct only for detected errors + depth shortfall.
+    // Velocity is NOT penalized — a fast clean rep is a good rep.
+    let score = 100;
+
+    // Error penalties (diminishing returns: 1st full, 2nd 70%, 3rd+ 50%)
+    const seen = {};
+    for (const e of errors) {
+      const base = e.level === 'critical' ? 18 : e.level === 'warning' ? 10 : 4;
+      const mult = seen[e.code] ? 0.5 : (Object.keys(seen).length === 1 ? 0.7 : 1.0);
+      score -= base * mult;
+      seen[e.code] = true;
+    }
+
+    // Depth shortfall: deduct up to 15pts if depthProxy < 0.85
+    const depthShortfall = Math.max(0, 0.85 - features.depthProxy);
+    score -= depthShortfall * 18;
+
+    // Stability bonus: if no errors AND very stable trajectory, +5 pts
+    if (errors.length === 0 && features.kneeStability < 0.0003 && features.trunkStability < 0.0003) {
+      score = Math.min(100, score + 5);
+    }
+
+    return Math.round(Math.max(0, Math.min(100, score)));
+  }
+
+  function scoreSet(repScores, riskEvents) {
+    if (!repScores.length) return { setScore:0, riskScore:0 };
+
+    // Weight recent reps more
+    const n = repScores.length;
+    const weighted = repScores.reduce((s, r, i) => s + r.repScore * (1 + i*0.1), 0);
+    const weightSum = repScores.reduce((s, _, i) => s + (1 + i*0.1), 0);
+    let setScore = weighted / weightSum;
+
+    // Penalize if many critical errors across set
+    const criticalCount = riskEvents.filter(e => e.level === 'critical').length;
+    setScore -= Math.min(15, criticalCount * 2);
+
+    // Risk score: weighted critical events over time window
+    const windowMs = (performance.now() - S.sessionStart);
+    const riskRaw  = riskEvents.reduce((s,e) => s + (e.level==='critical'?3:1), 0);
+    const riskScore = Math.min(100, Math.round(riskRaw / (windowMs/10000 + 1) * 5));
+
+    return {
+      setScore  : Math.round(Math.max(0, Math.min(100, setScore))),
+      riskScore : riskScore,
+    };
+  }
+
+  return { scoreRep, scoreSet };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 7 — feedbackEngine
+// TTS with priority queue, error banner, skeleton highlights
+// ════════════════════════════════════════════════════════════════════════
+const feedbackEngine = (() => {
+  let lastSpoke = 0;
+  let bannerTimeout = null;
+
+  // Pre-load voices once and pick the best French one
+  let _bestVoice = null;
+  function _loadVoice() {
+    const voices = speechSynthesis.getVoices();
+    // Priority: natural/enhanced > standard, female preferred for coaching
+    const preferred = [
+      'Thomas','Amelie','Aurelie','Marie','Julie',  // macOS/iOS
+      'Microsoft Julie','Microsoft Hortense',        // Windows
+      'Google français','Google French',             // Chrome Android
+    ];
+    for (const name of preferred) {
+      const v = voices.find(v => v.name.includes(name));
+      if (v) { _bestVoice = v; return; }
+    }
+    // Fallback: any French voice
+    _bestVoice = voices.find(v => v.lang.startsWith('fr')) || null;
+  }
+  speechSynthesis.onvoiceschanged = _loadVoice;
+  _loadVoice();
+
+  function speak(msg, priority = 2) {
+    if (!S.voiceEnabled) return;
+    const gap = priority === 1 ? 1200 : 2800;
+    if (performance.now() - lastSpoke < gap) return;
+    lastSpoke = performance.now();
+    if (!_bestVoice) _loadVoice();
+    const u = new SpeechSynthesisUtterance(msg);
+    u.lang  = 'fr-FR';
+    // Natural rhythm: slightly slow for clarity during effort
+    u.rate  = 0.88;
+    u.pitch = 1.0;
+    u.volume = 1.0;
+    if (_bestVoice) u.voice = _bestVoice;
+    if (speechSynthesis.speaking) speechSynthesis.cancel();
+    // Small delay on iOS to avoid cutting previous utterance
+    setTimeout(() => speechSynthesis.speak(u), 60);
+  }
+
+  function show(rule) {
+    ui.showErrorBanner(rule);
+    speak(rule.label.replace(/^[⚠️💡⚡]\s*/, ''),
+      rule.level === 'critical' ? 1 : rule.level === 'warning' ? 2 : 3);
+    clearTimeout(bannerTimeout);
+    bannerTimeout = setTimeout(() => ui.hideErrorBanner(), 3500);
+  }
+
+  function hide() { ui.hideErrorBanner(); }
+
+  return { speak, show, hide };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 8 — loggingEngine
+// Produces the structured JSON session log
+// ════════════════════════════════════════════════════════════════════════
+const loggingEngine = (() => {
+  function buildLog(setScore, riskScore) {
+    return {
+      exerciseId  : S.exercise,
+      timestamp   : new Date().toISOString(),
+      calibration : S.calibration,
+      reps        : S.setReps,
+      setScore,
+      riskScore,
+      deviceInfo  : {
+        avgFps        : +S.avgFps.toFixed(1),
+        avgConfidence : +S.avgConfidence.toFixed(3),
+        gpuFailed     : S.gpuFailed,
+        duration      : S.sessionDuration,
+      },
+    };
+  }
+
+  function download(log) {
+    const blob = new Blob([JSON.stringify(log, null, 2)], { type:'application/json' });
+    const a    = document.createElement('a');
+    a.href     = URL.createObjectURL(blob);
+    a.download = `coachai_log_${log.exerciseId}_${Date.now()}.json`;
+    a.click();
+  }
+
+  return { buildLog, download };
+})();
+
+// ════════════════════════════════════════════════════════════════════════
+// SESSION CONTROL  (wires all modules together)
+// ════════════════════════════════════════════════════════════════════════
+
+// Shared across modules
+window.S.voiceEnabled = true;
+
+window.selectExercise = function(id) {
+  S.exercise = id;
+  const ex   = EXERCISE_CONFIGS[id].meta;
+  document.getElementById('homeScreen').style.display  = 'none';
+  document.getElementById('setupScreen').style.display = 'flex';
+  document.getElementById('setupName').textContent   = `${ex.icon} ${ex.name}`;
+  document.querySelector('.setup-big-icon').textContent = ex.icon;
+  document.getElementById('setupCamera').textContent = `📷 ${ex.camera}`;
+  document.getElementById('setupTip').textContent    = `\u{1F4A1} ${ex.tip}`;
+
+  // Show progress mini-chart if history exists
+  const history = historyEngine.getProgressFor(id);
+  const progEl  = document.getElementById('setupProgress');
+  if (progEl) {
+    if (history.length >= 2) {
+      const bars = history.map(s => {
+        const h = Math.max(6, (s.setScore/100)*44);
+        const c = s.setScore>=80?'#00E676':s.setScore>=60?'#FFC107':'#FF6B35';
+        return `<div title="${s.setScore} pts · ${new Date(s.date).toLocaleDateString('fr')}"
+          style="flex:1;height:${h}px;background:${c};border-radius:3px;min-height:6px"></div>`;
+      }).join('');
+      const last  = history[history.length-1].setScore;
+      const first = history[0].setScore;
+      const trend = last > first ? `↗ +${last-first} pts` : last < first ? `↘ ${last-first} pts` : '→ Stable';
+      const trendC = last >= first ? '#00E676' : '#FF6B35';
+      progEl.innerHTML = `
+        <div style="font-size:10px;font-weight:700;letter-spacing:1px;color:rgba(255,255,255,0.35);margin-bottom:8px">
+          TES ${history.length} DERNIÈRES SESSIONS
+          <span style="color:${trendC};margin-left:8px">${trend}</span>
+        </div>
+        <div style="display:flex;align-items:flex-end;gap:3px;height:44px">${bars}</div>`;
+      progEl.style.display = 'block';
+    } else {
+      progEl.style.display = 'none';
+    }
+  }
+};
+
+window.startSession = async function() {
+  document.getElementById('setupScreen').style.display  = 'none';
+  document.getElementById('sessionScreen').style.display = 'flex';
+  const ex = EXERCISE_CONFIGS[S.exercise].meta;
+  document.getElementById('sessionExName').textContent   = `${ex.icon} ${ex.name}`;
+  document.getElementById('sessionExName').style.color   = ex.color;
+
+  // Reset state
+  Object.assign(S, {
+    repCount:0, setReps:[], timeline:[], currentRepErrors:[], riskEvents:[],
+    formScore:100, riskScore:0,
+    sessionStart: performance.now(),
+    sessionDuration:0,
+    prevAngles:{}, prevFeatTs:0, angleHistory:{},
+    descentAngles:[], kneeXHistory:[], spineHistory:[],
+    confHistory:[], fpsHistory:[],
+    calibrated:false, calibrating:false, calibration:{},
+  });
+  repEngine.reset();
+  errorEngine.reset();
+
+  ui.updateRepCount(0);
+  ui.updateScore(100);
+
+  await posePipeline.startCamera();
+  S.sessionActive = true;
+
+  // Start timer
+  clearInterval(S.timerInterval);
+  S.timerInterval = setInterval(() => {
+    S.sessionDuration = Math.floor((performance.now() - S.sessionStart)/1000);
+    const m = Math.floor(S.sessionDuration/60).toString().padStart(2,'0');
+    const s = (S.sessionDuration%60).toString().padStart(2,'0');
+    const el = document.getElementById('sessionTimer');
+    if (el) el.textContent = `${m}:${s}`;
+  }, 1000);
+
+  feedbackEngine.speak(`On démarre les ${ex.name}s. Centre-toi dans le cadre, je vais vérifier ta position.`, 1);
+  coachChat.reset();
+
+  // ── Show positioning guide first, then auto-start calibration when body detected
+  setTimeout(() => {
+    ui.showPositioningGuide();
+  }, 600);
+};
+
+
+// Auto-trigger calibration when position held for 1s
+let _posHoldStart = 0;
+function _positioningLoop() {
+  if (!S.sessionActive) return;
+  const guide = document.getElementById('posGuide');
+  if (!guide || guide.style.display === 'none') return;
+
+  const conf = S.avgConfidence;
+  const guideStatus = document.getElementById('posGuideStatus');
+  const guideBtn    = document.getElementById('posGuideBtn');
+  const guideDot    = document.getElementById('posGuideDot');
+
+  if (conf > 0.70) {
+    if (!_posHoldStart) _posHoldStart = Date.now();
+    const held = Date.now() - _posHoldStart;
+    const pct  = Math.min(100, (held / 1000) * 100);
+    if (guideStatus) { guideStatus.textContent = `✓ Bonne position — ${held < 1000 ? 'maintiens...' : 'Go !'}`; guideStatus.style.color = '#00FFB2'; }
+    if (guideDot) guideDot.style.background = '#00FFB2';
+    if (guideBtn)  { guideBtn.style.opacity = '1'; guideBtn.style.pointerEvents = 'all'; guideBtn.disabled = false; }
+    if (held >= 1200) { window._startCalibration(); return; }
+  } else {
+    _posHoldStart = 0;
+    if (conf > 0.40) {
+      if (guideStatus) { guideStatus.textContent = '⚡ Recule un peu, corps entier visible'; guideStatus.style.color = '#FF8C42'; }
+      if (guideDot) guideDot.style.background = '#FF8C42';
+    } else {
+      if (guideStatus) { guideStatus.textContent = '✗ Corps non détecté — ajuste ta position'; guideStatus.style.color = '#FF3B5C'; }
+      if (guideDot) guideDot.style.background = '#FF3B5C';
+    }
+    if (guideBtn) { guideBtn.style.opacity = '0.4'; guideBtn.style.pointerEvents = 'none'; guideBtn.disabled = true; }
+  }
+  setTimeout(_positioningLoop, 250);
+}
+
+window._startCalibration = function() {
+  _posHoldStart = 0;
+  ui.hidePositioningGuide();
+  ui.showCalibOverlay();
+  calibrationEngine.start();
+};
+
+window.endSet = async function() {
+  if (S.setReps.length === 0) { alert('Effectue au moins une répétition !'); return; }
+  S.sessionActive = false;
+  clearInterval(S.timerInterval);
+  cancelAnimationFrame(S.animFrameId);
+  document.getElementById('savingOverlay').style.display = 'flex';
+  await posePipeline.stopRecording();
+  posePipeline.stopCamera();
+  document.getElementById('savingOverlay').style.display = 'none';
+  document.getElementById('sessionScreen').style.display = 'none';
+
+  // Final scores
+  const { setScore, riskScore } = scoringEngine.scoreSet(S.setReps, S.riskEvents);
+  S.riskScore = riskScore;
+
+  feedbackEngine.speak(`Beau travail. Série terminée. Ton score est de ${setScore} sur cent.`, 1);
+
+  // Build & store log
+  const log = loggingEngine.buildLog(setScore, riskScore);
+  S.sessionLog = log;
+  console.info('[CoachAI log]', JSON.stringify(log, null, 2));
+  historyEngine.save(log);
+
+  ui.showSummary(setScore, riskScore);
+};
+
+window.goHome = function() {
+  if (S.recordedUrl) { URL.revokeObjectURL(S.recordedUrl); S.recordedUrl = null; }
+  document.getElementById('summaryScreen').style.display = 'none';
+  document.getElementById('homeScreen').style.display    = 'flex';
+};
+window.newSet = function() {
+  document.getElementById('summaryScreen').style.display = 'none';
+  window.startSession();
+};
+window.toggleSkeleton = function() {
+  S.skeletonVisible = !S.skeletonVisible;
+  document.getElementById('toggleSkBtn').textContent = S.skeletonVisible ? '👁' : '🚫';
+};
+window.toggleVoice = function() {
+  S.voiceEnabled = !S.voiceEnabled; speechSynthesis.cancel();
+  document.getElementById('toggleVoiceBtn').textContent = S.voiceEnabled ? '🔊' : '🔇';
+};
+window.downloadReplay = function() {
+  if (!S.recordedBlob) return;
+  const a = document.createElement('a');
+  a.href = S.recordedUrl;
+  a.download = `coachai_${S.exercise}_${Date.now()}.webm`;
+  a.click();
+};
+window.downloadLog = function() {
+  if (S.sessionLog) loggingEngine.download(S.sessionLog);
+};
+
+// ════════════════════════════════════════════════════════════════════════
+// UI MODULE  —  purely presentational, no analysis logic
+// ════════════════════════════════════════════════════════════════════════
+const ui = (() => {
+
+  // ── Skeleton draw (shared live + composite canvas)
+  const CONN = [[11,13],[13,15],[12,14],[14,16],[11,12],[11,23],[12,24],
+                [23,24],[23,25],[25,27],[24,26],[26,28],[27,29],[28,30],[29,31],[30,32]];
+  const ERR_LM = {
+    KNEE_VALGUS_L:[25,27], KNEE_VALGUS_R:[26,28], FORWARD_LEAN:[11,12,23,24],
+    DEPTH:[23,24,25,26], BACK_ROUND:[11,12,23,24],
+    HIP_SAG:[23,24], HIP_HIGH:[23,24], RANGE:[13,14,15,16], NECK_FORWARD:[0,7,8],
+    KNEE_CAVE_L:[25,27], KNEE_FORWARD:[25,31], TRUNK_LEAN:[11,12,23,24], DEPTH_LUNGE:[23,24,25,26], HEEL_RISE:[27,28,29,31], HEEL_RISE:[29,31], HEEL_RISE:[29,31],
+  };
+
+  function drawSkeleton(lm, ctx, w, h, errCodes) {
+    if (!S.skeletonVisible) return;
+    const errSet = new Set(errCodes.flatMap(c => ERR_LM[c]||[]));
+    ctx.lineCap = 'round';
+    // Canvas has CSS scaleX(-1) so use normal coords — they align with mirrored video
+    for (const [a,b] of CONN) {
+      const pa=lm[a], pb=lm[b];
+      if (!pa||!pb||(pa.visibility||0)<0.35||(pb.visibility||0)<0.35) continue;
+      const ie = errSet.has(a)||errSet.has(b);
+      ctx.strokeStyle = ie ? 'rgba(255,59,92,0.95)' : 'rgba(0,255,178,0.85)';
+      ctx.lineWidth   = ie ? 4 : 2.5;
+      ctx.beginPath(); ctx.moveTo(pa.x*w, pa.y*h); ctx.lineTo(pb.x*w, pb.y*h); ctx.stroke();
+    }
+    for (const i of [0,11,12,13,14,15,16,23,24,25,26,27,28]) {
+      const p=lm[i]; if(!p||(p.visibility||0)<0.35) continue;
+      const x=p.x*w, y=p.y*h, ie=errSet.has(i);
+      if (ie) {
+        ctx.beginPath(); ctx.arc(x,y,14,0,Math.PI*2);
+        ctx.strokeStyle='rgba(255,59,92,0.35)'; ctx.lineWidth=2; ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(x,y,6,0,Math.PI*2);
+      ctx.fillStyle = ie ? '#FF3B5C' : '#00FFB2'; ctx.fill();
+      ctx.beginPath(); ctx.arc(x,y,2.5,0,Math.PI*2);
+      ctx.fillStyle='white'; ctx.fill();
+    }
+  }
+
+  function _rrect(ctx, x, y, w, h, r) {
+    ctx.beginPath(); ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y);
+    ctx.arcTo(x+w,y,x+w,y+r,r); ctx.lineTo(x+w,y+h-r);
+    ctx.arcTo(x+w,y+h,x+w-r,y+h,r); ctx.lineTo(x+r,y+h);
+    ctx.arcTo(x,y+h,x,y+h-r,r); ctx.lineTo(x,y+r);
+    ctx.arcTo(x,y,x+r,y,r); ctx.closePath();
+  }
+
+  // HUD drawn into composite canvas (appears in the recorded video)
+  function _drawHUD(ctx, w, h) {
+    const score  = S.formScore;
+    const sc     = scoreColor(score);
+    const errMsg = S.currentRepErrors[0]?.label || '';
+    ctx.save();
+    // Score pill (top right)
+    ctx.fillStyle = 'rgba(0,0,0,0.58)';
+    _rrect(ctx, w-90, 12, 78, 38, 19); ctx.fill();
+    ctx.font='bold 19px Arial'; ctx.fillStyle=sc; ctx.textAlign='center';
+    ctx.fillText(score, w-51, 36);
+    // Rep (top left)
+    _rrect(ctx, 12, 12, 72, 38, 19); ctx.fillStyle='rgba(0,0,0,0.58)'; ctx.fill();
+    ctx.font='bold 16px Arial'; ctx.fillStyle='white'; ctx.textAlign='center';
+    ctx.fillText(`${S.repCount} reps`, 48, 36);
+    // Phase indicator
+    const phaseLabel = { waiting:'–', down:'⬇', bottom:'↙', up:'⬆' }[S.repPhase] || '';
+    ctx.font='14px Arial'; ctx.fillStyle='rgba(255,255,255,0.5)';
+    ctx.fillText(phaseLabel, w/2, 32);
+    // Error banner
+    if (errMsg) {
+      ctx.fillStyle = errMsg.startsWith('⚠️') ? 'rgba(255,23,68,0.88)'
+        : errMsg.startsWith('💡') ? 'rgba(0,170,60,0.88)' : 'rgba(230,160,0,0.88)';
+      _rrect(ctx, 14, h-58, w-28, 42, 11); ctx.fill();
+      ctx.font='500 13px Arial'; ctx.fillStyle='white'; ctx.textAlign='left';
+      ctx.fillText(errMsg, 26, h-30, w-52);
+    }
+    ctx.restore();
+  }
+
+  // Called from pose pipeline after skeleton draw
+  // (we expose drawSkeleton and _drawHUD as the pipeline calls them directly)
+  window._drawSkeleton = drawSkeleton;
+  window._drawHUD      = _drawHUD;
+
+  function scoreColor(s) { return s>=80?'#00FFB2':s>=60?'#FF8C42':'#FF3B5C'; }
+  function riskColor(r)   { return r<=20?'#00FFB2':r<=50?'#FF8C42':'#FF3B5C'; }
+
+  function updateConfBar(c) {
+    const col=c>0.7?'#00FFB2':c>0.4?'#FF8C42':'#FF3B5C';
+    const bar=document.getElementById('confBar'), lbl=document.getElementById('confLabel');
+    if (bar) { bar.style.width=`${Math.round(c*100)}%`; bar.style.background=col; }
+    if (lbl) { lbl.style.color=col; lbl.textContent=c>0.7?'✓ Détection OK':c>0.4?'⚡ Faible':'✗ Non détecté'; }
+  }
+
+  function updateRepCount(n) {
+    const el=document.getElementById('repCount'); if(!el)return;
+    el.textContent=n; el.classList.add('pulse');
+    setTimeout(()=>el.classList.remove('pulse'),220);
+  }
+
+  function updateScore(s) {
+    const ring=document.getElementById('scoreRing'), val=document.getElementById('scoreVal');
+    if (!ring||!val) return;
+    const c=scoreColor(s);
+    ring.style.strokeDashoffset=175.9*(1-s/100); ring.style.stroke=c;
+    val.textContent=s; val.style.color=c;
+  }
+
+  function showErrorBanner(rule) {
+    const b=document.getElementById('errorBanner'), m=document.getElementById('errorMsg');
+    if (!b||!m) return;
+    m.textContent=rule.label;
+    b.style.background=rule.level==='critical'?'rgba(255,59,92,0.15)':rule.level==='warning'?'rgba(255,140,66,0.15)':'rgba(0,201,255,0.12)';
+    b.style.borderColor=rule.level==='critical'?'rgba(255,59,92,0.5)':rule.level==='warning'?'rgba(255,140,66,0.5)':'rgba(0,201,255,0.4)';
+    b.classList.add('visible');
+  }
+  function hideErrorBanner() { document.getElementById('errorBanner')?.classList.remove('visible'); }
+
+  // ── Positioning guide
+  function showPositioningGuide() {
+    const el = document.getElementById('posGuide');
+    if (el) el.style.display = 'flex';
+    setTimeout(_positioningLoop, 300);
+  }
+  function hidePositioningGuide() {
+    const el = document.getElementById('posGuide');
+    if (el) el.style.display = 'none';
+  }
+
+  // ── Calibration overlay
+  function showCalibOverlay() {
+    const ov = document.getElementById('calibOverlay');
+    if (ov) ov.style.display = 'flex';
+  }
+  function updateCalibBar(pct) {
+    const bar = document.getElementById('calibBar');
+    if (bar) bar.style.width = `${Math.round(pct*100)}%`;
+    const lbl = document.getElementById('calibCountdown');
+    if (lbl) lbl.textContent = `${Math.max(0, Math.ceil(4*(1-pct)))} s`;
+  }
+  function showCalibDone() {
+    const ov = document.getElementById('calibOverlay');
+    if (ov) ov.style.display = 'none';
+    feedbackEngine.speak("Parfait. Calibration terminée. À toi de jouer.", 1);
+    // Countdown visual feedback
+    const el = document.getElementById('calibStatus');
+    if (el) { el.textContent = '✓ Calibration terminée'; el.style.color='#00E676'; }
+  }
+
+  // ── Summary screen
+  function showSummary(setScore, riskScore) {
+    document.getElementById('summaryScreen').style.display = 'flex';
+    const reps  = S.setReps;
+    const exMeta = EXERCISE_CONFIGS[S.exercise].meta;
+
+    document.getElementById('summaryTitle').textContent = `${exMeta.icon} ${exMeta.name}`;
+    document.getElementById('summaryReps').textContent  = `${reps.length} répétitions · ${S.sessionDuration}s`;
+    document.getElementById('summaryScore').textContent = setScore;
+    document.getElementById('summaryScore').style.color = scoreColor(setScore);
+    document.getElementById('summaryLabel').textContent =
+      setScore>=90?'Excellent ! 🏆':setScore>=75?'Très bien ! 💪':
+      setScore>=60?'Bien ! 👍':setScore>=45?'À améliorer 📈':'Continuons ! 🎯';
+    document.getElementById('summaryLabel').style.color = scoreColor(setScore);
+    document.getElementById('summaryPriBtn').style.background = exMeta.grad;
+
+    // Big ring
+    const circ=2*Math.PI*54, ring=document.getElementById('bigRingArc');
+    ring.style.strokeDasharray=circ; ring.style.strokeDashoffset=circ*(1-setScore/100);
+    ring.style.stroke=scoreColor(setScore);
+
+    // Risk badge
+    const riskBadge = document.getElementById('riskBadge');
+    const riskLbl   = document.getElementById('riskLabel');
+    const riskValEl = document.getElementById('riskVal');
+    if (riskBadge) {
+      riskBadge.style.background  = riskColor(riskScore) + '22';
+      riskBadge.style.borderColor = riskColor(riskScore) + '66';
+    }
+    if (riskValEl) { riskValEl.textContent = riskScore; riskValEl.style.color = riskColor(riskScore); }
+    if (riskLbl)   {
+      riskLbl.textContent = riskScore<=20?'Faible risque blessure'
+        :riskScore<=50?'Risque modéré ⚠️':'Risque élevé — travaille ta technique 🔴';
+      riskLbl.style.color = riskColor(riskScore);
+    }
+
+    // Rep chart (clickable)
+    const chart = document.getElementById('repChart'); chart.innerHTML='';
+    const maxS  = Math.max(...reps.map(r=>r.repScore), 1);
+    reps.forEach((r,i) => {
+      const h=Math.max(8,(r.repScore/maxS)*68), c=scoreColor(r.repScore);
+      const d=document.createElement('div');
+      d.style.cssText='display:flex;flex-direction:column;align-items:center;flex:1;gap:4px;cursor:pointer';
+      d.title=`Rep ${i+1} — ${r.repScore} pts · clique pour revoir`;
+      d.onclick=()=>window.seekToRep(i);
+      d.innerHTML=`<div style="font-size:10px;font-weight:700;color:${c}">${r.repScore}</div>
+        <div style="height:${h}px;background:${c};border-radius:4px;width:100%;min-height:8px;transition:opacity.15s"
+          onmouseover="this.style.opacity='.5'" onmouseout="this.style.opacity='1'"></div>
+        <div style="font-size:9px;color:rgba(255,255,255,0.35)">${i+1}</div>`;
+      chart.appendChild(d);
+    });
+
+    _buildReplay();
+    _buildHistoryChart();
+  }
+
+  function _buildHistoryChart() {
+    const history = historyEngine.getProgressFor(S.exercise);
+    const card    = document.getElementById('historyCard');
+    const chart   = document.getElementById('historyChart');
+    if (!card || !chart || history.length < 2) { if(card) card.style.display='none'; return; }
+    card.style.display = 'block';
+    const maxS = Math.max(...history.map(s=>s.setScore), 1);
+    chart.innerHTML = history.map((s,i) => {
+      const h = Math.max(6, (s.setScore/maxS)*56);
+      const c = scoreColor(s.setScore);
+      const d = new Date(s.date).toLocaleDateString('fr',{day:'numeric',month:'short'});
+      return `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;cursor:default" title="${d} — ${s.setScore} pts">
+        <div style="font-size:9px;color:${c};font-weight:700">${s.setScore}</div>
+        <div style="width:100%;height:${h}px;background:${c};border-radius:3px;opacity:${i===history.length-1?1:0.55}"></div>
+        <div style="font-size:8px;color:rgba(255,255,255,0.3)">${d}</div>
+      </div>`;
+    }).join('');
+  }
+
+  // ── Replay player
+  function _buildReplay() {
+    const section = document.getElementById('replaySection');
+    const dlBtn   = document.getElementById('dlBtn');
+    if (!S.recordedUrl) {
+      section.innerHTML=`<div class="sc-title">📹 Replay annoté</div>
+        <div style="color:rgba(255,255,255,0.3);font-size:13px;text-align:center;padding:18px 0">
+          Enregistrement indisponible.<br>Utilise Chrome ou Edge.
+        </div>`;
+      if(dlBtn) dlBtn.style.display='none';
+      return;
+    }
+    if(dlBtn) dlBtn.style.display='block';
+    const dur=S.sessionDuration||1;
+
+    const markers=S.timeline.map(ev=>{
+      const pct=Math.min(96,(ev.time/dur)*100);
+      const col=ev.type==='good'?'#00FFB2':'#FF3B5C';
+      return `<div class="tl-dot" style="left:${pct}%;background:${col}"
+        onclick="window.seekRV(${ev.time})" title="${ev.label}"></div>`;
+    }).join('');
+
+    const evHTML=S.timeline.length===0
+      ?`<div style="color:rgba(255,255,255,0.28);font-size:13px;text-align:center;padding:14px 0">Aucun événement</div>`
+      :S.timeline.map(ev=>{
+        const c=ev.type==='good'?'#00FFB2':'#FF3B5C', icon=ev.type==='good'?'✅':'⚠️';
+        const mm=Math.floor(ev.time/60).toString().padStart(2,'0');
+        const ss=Math.floor(ev.time%60).toString().padStart(2,'0');
+        const errTxt=ev.errors?.length
+          ?`<div style="font-size:11px;color:rgba(255,255,255,0.36);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+              ${ev.errors.slice(0,2).map(e=>e.label?.replace(/^[⚠️💡⚡]\s*/,'')||e.code).join(' · ')}
+            </div>`:''
+        return `<div class="ev-row" onclick="window.seekRV(${ev.time})">
+          <span style="font-size:15px;flex-shrink:0">${icon}</span>
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:600;color:${c};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${ev.label}</div>
+            ${errTxt}
+          </div>
+          <div class="ev-ts">${mm}:${ss}</div>
+        </div>`;
+      }).join('');
+
+    section.innerHTML=`
+      <div class="sc-title">📹 Replay annoté — clique sur une rep pour revoir</div>
+      <div class="rv-player">
+        <video id="rvVid" src="${S.recordedUrl}" playsinline
+          style="width:100%;display:block;border-radius:10px 10px 0 0;background:#000;max-height:200px;object-fit:contain"></video>
+        <div class="rv-controls">
+          <button class="rv-play-btn" id="rvPlayBtn" onclick="window.toggleRV()">▶</button>
+          <div class="rv-bar-wrap" id="rvBarWrap" onclick="window.rvBarClick(event)">
+            <div class="rv-bar-bg"><div class="rv-bar-fill" id="rvBarFill"></div></div>
+            ${markers}
+          </div>
+          <div class="rv-time" id="rvTimeLbl">0:00</div>
+        </div>
+      </div>
+      <div class="rv-legend">
+        <span class="rv-ldot" style="background:#00E676"></span><span>Bonne rep</span>
+        <span class="rv-ldot" style="background:#FF1744"></span><span>Erreur détectée</span>
+      </div>
+      <div class="sc-subtitle">Moments clés</div>
+      <div class="ev-list">${evHTML}</div>`;
+
+    const rv=document.getElementById('rvVid');
+    rv.addEventListener('timeupdate',()=>{
+      const pct=rv.duration?(rv.currentTime/rv.duration)*100:0;
+      const fill=document.getElementById('rvBarFill'); if(fill) fill.style.width=`${pct}%`;
+      const lbl=document.getElementById('rvTimeLbl');
+      if(lbl){const m=Math.floor(rv.currentTime/60),s=Math.floor(rv.currentTime%60).toString().padStart(2,'0');lbl.textContent=`${m}:${s}`;}
+    });
+    rv.addEventListener('play', ()=>{const b=document.getElementById('rvPlayBtn');if(b)b.textContent='⏸';});
+    rv.addEventListener('pause',()=>{const b=document.getElementById('rvPlayBtn');if(b)b.textContent='▶';});
+    rv.addEventListener('ended',()=>{const b=document.getElementById('rvPlayBtn');if(b)b.textContent='↺';});
+  }
+
+  return {
+    updateConfBar, updateRepCount, updateScore,
+    showErrorBanner, hideErrorBanner,
+    showCalibOverlay, updateCalibBar, showCalibDone,
+    showPositioningGuide, hidePositioningGuide,
+    showSummary, scoreColor,
+  };
+})();
+
+// ── Replay controls
+window.toggleRV   = function(){const rv=document.getElementById('rvVid');if(!rv)return;rv.ended?(rv.currentTime=0,rv.play()):rv.paused?rv.play():rv.pause();};
+window.seekRV     = function(t){const rv=document.getElementById('rvVid');if(!rv)return;rv.currentTime=Math.max(0,t-1.5);rv.play();};
+window.seekToRep  = function(i){const ev=S.timeline[i];if(ev)window.seekRV(ev.time);};
+window.rvBarClick = function(e){
+  const rv=document.getElementById('rvVid');if(!rv||!rv.duration)return;
+  const bar=document.getElementById('rvBarWrap'),r=bar.getBoundingClientRect();
+  rv.currentTime=((e.clientX-r.left)/r.width)*rv.duration;
+};
+
+// ── Utility
+function setStatus(msg, cls) { const el=document.getElementById('status'); if(el){el.textContent=msg;el.className=`status ${cls}`;} }
+
+// ════════════════════════════════════════════════════════════════════════
+// MODULE 9 — historyEngine  (localStorage — last 30 sessions)
+// ════════════════════════════════════════════════════════════════════════
+const historyEngine = (() => {
+  const KEY = 'coachai_sessions_v2';
+
+  function load() {
+    try { return JSON.parse(localStorage.getItem(KEY) || '[]'); }
+    catch { return []; }
+  }
+
+  function save(log) {
+    try {
+      const sessions = load();
+      sessions.push({
+        date      : log.timestamp,
+        exercise  : log.exerciseId,
+        setScore  : log.setScore,
+        riskScore : log.riskScore,
+        reps      : log.reps.length,
+        duration  : log.deviceInfo.duration,
+      });
+      // Keep last 30
+      if (sessions.length > 30) sessions.splice(0, sessions.length - 30);
+      localStorage.setItem(KEY, JSON.stringify(sessions));
+    } catch(e) { console.warn('History save failed', e); }
+  }
+
+  function getProgressFor(exId) {
+    return load().filter(s => s.exercise === exId).slice(-10);
+  }
+
+  return { save, load, getProgressFor };
+})();
+
+
+// ══════════════════════════════════════════════════════════
+// COACH CHATBOT — Anthropic API
+// ══════════════════════════════════════════════════════════
+const coachChat = (() => {
+  let messages = [];          // conversation history
+  let sessionContext = null;  // built from S.sessionLog when summary shows
+
+  function buildContext() {
+    if (!S.sessionLog) return '';
+    const ex   = EXERCISE_CONFIGS[S.exercise];
+    const reps = S.setReps;
+    const errs = {};
+    for (const r of reps) {
+      for (const e of r.topErrors || []) {
+        errs[e] = (errs[e] || 0) + 1;
+      }
+    }
+    const errSummary = Object.entries(errs)
+      .sort((a,b) => b[1]-a[1])
+      .map(([code, n]) => {
+        const rule = ex.errors.find(r => r.code === code);
+        return `${rule ? rule.label : code} (×${n})`;
+      }).join(', ') || 'aucune erreur détectée';
+
+    const scores = reps.map(r => r.repScore);
+    const avgScore = scores.length ? Math.round(scores.reduce((a,b)=>a+b,0)/scores.length) : 0;
+    const trend = scores.length > 2
+      ? (scores[scores.length-1] > scores[0] ? 'progression' : scores[scores.length-1] < scores[0] ? 'régression' : 'stable')
+      : 'n/a';
+
+    return `Tu es Kinexa, un coach de mouvement expert, précis et bienveillant. Tu parles en français.
+
+SESSION ANALYSÉE:
+- Exercice: ${ex.meta.name}
+- Répétitions: ${reps.length}
+- Score FormScore: ${S.sessionLog.setScore}/100
+- Score de risque blessure: ${S.sessionLog.riskScore}/100
+- Score moyen par rep: ${avgScore}
+- Tendance en cours de série: ${trend}
+- Principales erreurs détectées: ${errSummary}
+- Durée: ${S.sessionLog.deviceInfo?.duration || 0}s
+- FPS moyen: ${S.sessionLog.deviceInfo?.avgFps || 0}
+- Confiance détection: ${Math.round((S.sessionLog.deviceInfo?.avgConfidence || 0) * 100)}%
+
+Réponds de manière concise et actionnable (max 3-4 lignes). Utilise des bullet points si pertinent. Sois direct, pas de flatterie excessive.`;
+  }
+
+  async function send(userMsg) {
+    if (!sessionContext) sessionContext = buildContext();
+    messages.push({ role: 'user', content: userMsg });
+    _appendMsg('user', userMsg);
+    _showTyping();
+
+    const apiMessages = messages.map(m => ({ role: m.role, content: m.content }));
+
+    try {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-20250514',
+          max_tokens: 400,
+          system: sessionContext,
+          messages: apiMessages,
+        }),
+      });
+      const data = await res.json();
+      const reply = data.content?.[0]?.text || "Désolé, je n'ai pas pu répondre.";
+      messages.push({ role: 'assistant', content: reply });
+      _removeTyping();
+      _appendMsg('ai', reply);
+    } catch(e) {
+      _removeTyping();
+      _appendMsg('ai', '⚠️ Connexion impossible. Vérifie ta connexion internet.');
+      console.error('Chat API error:', e);
+    }
+  }
+
+  function _appendMsg(role, text) {
+    const container = document.getElementById('chatMessages');
+    if (!container) return;
+    const div = document.createElement('div');
+    div.className = `chat-msg ${role}`;
+    // Convert markdown-like bullets to HTML
+    const formatted = text
+      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      .replace(/^[-•] /gm, '· ')
+      .split('\n').join('<br>');
+    div.innerHTML = `
+      <div class="chat-avatar">${role === 'ai' ? '🤖' : '👤'}</div>
+      <div class="chat-bubble">${formatted}</div>`;
+    container.appendChild(div);
+    container.scrollTop = container.scrollHeight;
+    // Hide quick buttons after first message
+    const qb = document.getElementById('quickBtns');
+    if (qb && messages.length > 1) qb.style.display = 'none';
+  }
+
+  function _showTyping() {
+    const container = document.getElementById('chatMessages');
+    if (!container) return;
+    const div = document.createElement('div');
+    div.className = 'chat-msg ai'; div.id = 'typingIndicator';
+    div.innerHTML = '<div class="chat-avatar">🤖</div><div class="chat-bubble"><div class="chat-typing"><span></span><span></span><span></span></div></div>';
+    container.appendChild(div);
+    container.scrollTop = container.scrollHeight;
+  }
+  function _removeTyping() {
+    document.getElementById('typingIndicator')?.remove();
+  }
+
+  function reset() {
+    messages = [];
+    sessionContext = null;
+    const cm = document.getElementById('chatMessages');
+    if (cm) cm.innerHTML = '';
+    const qb = document.getElementById('quickBtns');
+    if (qb) qb.style.display = 'flex';
+  }
+
+  return { send, reset };
+})();
+
+window.toggleCoachChat = function() {
+  const panel = document.getElementById('chatPanel');
+  const icon  = document.getElementById('chatToggleIcon');
+  if (!panel) return;
+  const open = panel.style.display === 'none';
+  panel.style.display = open ? 'block' : 'none';
+  if (icon) { icon.textContent = open ? '▲' : '▼'; icon.style.transform = open ? 'rotate(0deg)' : ''; }
+  // Send welcome message on first open
+  if (open && document.getElementById('chatMessages')?.children.length === 0) {
+    const ex = EXERCISE_CONFIGS[S.exercise];
+    const score = S.sessionLog?.setScore || 0;
+    const greeting = score >= 80
+      ? `Belle session ! ${ex.meta.name}s à ${score}/100. Tu veux qu'on analyse quelque chose en détail ?`
+      : `Session de ${ex.meta.name}s notée ${score}/100. J'ai quelques points à te signaler. Par quoi on commence ?`;
+    setTimeout(() => {
+      const cm = document.getElementById('chatMessages');
+      if (cm && cm.children.length === 0) {
+        const div = document.createElement('div');
+        div.className = 'chat-msg ai';
+        div.innerHTML = `<div class="chat-avatar">🤖</div><div class="chat-bubble">${greeting}</div>`;
+        cm.appendChild(div);
+      }
+    }, 200);
+  }
+};
+
+window.sendChat = async function() {
+  const input = document.getElementById('chatInput');
+  if (!input) return;
+  const msg = input.value.trim();
+  if (!msg) return;
+  input.value = '';
+  input.style.height = '';
+  await coachChat.send(msg);
+};
+
+window.quickAsk = async function(q) {
+  const input = document.getElementById('chatInput');
+  if (input) input.value = q;
+  await window.sendChat();
+};
+
+// ── Boot
+posePipeline.init().catch(err => {
+  document.getElementById('loadingOverlay').innerHTML=`
+    <div style="text-align:center;padding:40px">
+      <div style="font-size:48px">❌</div>
+      <div style="color:white;font-size:18px;font-weight:700;margin-top:12px">Erreur chargement</div>
+      <div style="color:rgba(255,255,255,0.5);font-size:13px;margin-top:8px">${err.message}</div>
+      <button onclick="location.reload()" style="margin-top:20px;padding:12px 24px;background:#00E5FF;color:#000;border:none;border-radius:12px;font-weight:700;cursor:pointer">Réessayer</button>
+    </div>`;
+});
+</script>
+
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Syne:wght@400;700;800;900&family=DM+Sans:wght@300;400;500;600&display=swap');
+:root{--cyan:#00FFB2;--green:#00FFB2;--secondary:#00C9FF;--error:#FF3B5C;--warning:#FF8C42;--bg:#080A0F;--sf:rgba(255,255,255,0.04);--bd:rgba(255,255,255,0.07)}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;background:var(--bg);font-family:'DM Sans',sans-serif;color:white}
+.screen{position:fixed;inset:0;z-index:10;display:none;flex-direction:column;align-items:center;overflow-y:auto}
+
+/* LANDSCAPE */
+@media (orientation:landscape) and (max-height:500px){
+  .rep-center{top:42%;transform:translate(-50%,-50%)}
+  #repCount{font-size:72px}
+  .session-top{padding-top:8px}
+  .session-bottom{padding-bottom:8px}
+  #errorBanner{bottom:72px}
+  .conf-wrap{margin-top:44px}
+}
+/* LOADING */
+#loadingOverlay{position:fixed;inset:0;z-index:100;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px}
+.logo{font-family:'Bebas Neue',cursive;font-size:48px;letter-spacing:6px}.logo span{color:var(--cyan)}
+.loading-bar{width:200px;height:3px;background:rgba(255,255,255,0.1);border-radius:2px;overflow:hidden}
+.lfill{height:100%;background:var(--cyan);animation:lf 5s ease forwards}@keyframes lf{to{width:100%}}
+.status{font-size:14px;color:rgba(255,255,255,0.5)}.status.ok{color:var(--green)}.status.error{color:#FF1744}
+
+/* SAVING */
+#savingOverlay{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,0.9);display:none;flex-direction:column;align-items:center;justify-content:center;gap:14px}
+.spin{width:38px;height:38px;border:3px solid rgba(255,255,255,0.12);border-top-color:var(--cyan);border-radius:50%;animation:sp .8s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+
+/* HOME */
+#homeScreen{background:radial-gradient(ellipse 600px 400px at 30% 10%,#0D2030 0%,var(--bg) 65%);padding-top:max(env(safe-area-inset-top,20px),20px)}
+.home-scroll{width:100%;max-width:480px;padding:0 18px}
+.home-top{padding:14px 0 18px}
+.home-greeting{font-family:'Syne',sans-serif;font-size:28px;font-weight:900}
+.home-sub{color:rgba(255,255,255,0.4);font-size:14px;margin-top:4px}
+.earphones-banner{display:flex;align-items:center;gap:12px;background:rgba(255,220,0,0.07);border:1px solid rgba(255,220,0,0.28);border-radius:14px;padding:14px;margin-bottom:14px}
+.earphones-title{font-weight:800;font-size:13px;color:#FFE066;margin-bottom:2px}
+.earphones-sub{font-size:12px;color:rgba(255,255,255,0.58);line-height:1.5}
+.section-label{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:rgba(255,255,255,0.35);margin-bottom:12px;font-weight:700}
+.ex-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.ex-card{border-radius:18px;overflow:hidden;cursor:pointer;transition:transform .15s;aspect-ratio:1.15;box-shadow:0 4px 18px rgba(0,0,0,0.3)}
+.ex-card:hover{transform:translateY(-2px)}.ex-card:active{transform:scale(0.95)}
+.ex-inner{width:100%;height:100%;padding:16px;display:flex;flex-direction:column;justify-content:space-between}
+.ex-icon{font-size:28px}.ex-name{font-family:'Bebas Neue',cursive;font-size:18px;letter-spacing:1px;color:rgba(0,0,0,0.8)}
+.ex-diff{display:flex;gap:4px}.ex-dot{width:5px;height:5px;border-radius:50%;background:rgba(0,0,0,0.5)}.ex-dot.off{opacity:.2}
+.info-badge{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:13px 15px;font-size:12px;color:rgba(255,255,255,0.58);line-height:1.6}
+.info-badge strong{color:var(--cyan)}
+
+/* SETUP */
+#setupScreen{background:radial-gradient(ellipse 500px 300px at 50% 0%,#0D2030 0%,var(--bg) 70%);align-items:center;justify-content:center;padding:28px 22px;overflow-y:auto}
+.setup-box{width:100%;max-width:420px;background:var(--sf);border:1px solid var(--bd);border-radius:26px;padding:30px 24px;text-align:center}
+.setup-big-icon{font-size:56px;margin-bottom:8px}
+#setupName{font-family:'Bebas Neue',cursive;font-size:36px;letter-spacing:2px;margin-bottom:16px}
+.setup-item{text-align:left;background:rgba(255,255,255,0.04);border-radius:11px;padding:12px 14px;margin-bottom:10px;font-size:13px;line-height:1.5;color:rgba(255,255,255,0.78)}
+.start-btn{width:100%;padding:18px;border-radius:18px;border:none;color:#080A0F;font-family:'Bebas Neue',cursive;font-size:20px;letter-spacing:2px;cursor:pointer;margin-top:16px;background:linear-gradient(135deg,var(--cyan),var(--secondary));transition:opacity .2s,transform .15s}
+.start-btn:hover{opacity:.9}.start-btn:active{transform:scale(0.97)}
+.back-link{margin-top:13px;color:rgba(255,255,255,0.32);font-size:13px;cursor:pointer}.back-link:hover{color:var(--cyan)}
+
+/* SESSION */
+#sessionScreen{padding:0;background:#000;overflow:hidden}
+#videoWrapper{position:relative;width:100%;height:100%}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#liveOverlay{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1);pointer-events:none}
+.grad-top{position:absolute;top:0;left:0;right:0;height:210px;background:linear-gradient(to bottom,rgba(0,0,0,0.82),transparent);pointer-events:none;z-index:5}
+.grad-bot{position:absolute;bottom:0;left:0;right:0;height:220px;background:linear-gradient(to top,rgba(0,0,0,0.9),transparent);pointer-events:none;z-index:5}
+.rec-dot{position:absolute;top:max(env(safe-area-inset-top,20px),20px);left:50%;transform:translateX(-50%);margin-top:84px;display:flex;align-items:center;gap:5px;background:rgba(0,0,0,0.45);border-radius:20px;padding:4px 10px;z-index:10}
+.rec-pulse{width:7px;height:7px;background:#FF1744;border-radius:50%;animation:blink 1.2s ease-in-out infinite}
+@keyframes blink{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(255,23,68,0.4)}50%{opacity:.4;box-shadow:0 0 0 5px rgba(255,23,68,0)}}
+.rec-label{font-size:10px;font-weight:800;letter-spacing:1.5px;color:#FF1744}
+.session-top{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;justify-content:space-between;padding:max(env(safe-area-inset-top,20px),20px) 16px 0;z-index:10}
+.close-x{width:38px;height:38px;background:rgba(255,255,255,0.18);backdrop-filter:blur(8px);border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:16px;border:none;color:white}
+.close-x:hover{background:rgba(255,255,255,0.28)}
+#sessionExName{font-family:'Bebas Neue',cursive;font-size:20px;letter-spacing:1px;text-align:center}
+#sessionTimer{color:rgba(255,255,255,0.42);font-size:12px;text-align:center;margin-top:2px}
+.score-ring-wrap{position:relative;width:60px;height:60px}.score-ring-wrap svg{transform:rotate(-90deg)}
+#scoreRing{stroke-dasharray:175.9;stroke-dashoffset:0;stroke:var(--cyan);fill:none;stroke-width:6;stroke-linecap:round;transition:stroke-dashoffset .3s,stroke .3s}
+.score-bg{fill:none;stroke:rgba(255,255,255,0.12);stroke-width:6}
+.score-center{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+#scoreVal{font-family:'Bebas Neue',cursive;font-size:17px;color:var(--green)}
+.conf-wrap{position:absolute;top:max(env(safe-area-inset-top,20px),20px);left:50%;transform:translateX(-50%);margin-top:72px;display:flex;flex-direction:column;align-items:center;gap:5px;z-index:10}
+.conf-track{width:90px;height:4px;background:rgba(255,255,255,0.14);border-radius:2px;overflow:hidden}
+#confBar{height:100%;width:0;border-radius:2px;transition:width .3s,background .3s}
+#confLabel{font-size:11px;font-weight:700}
+.rep-center{position:absolute;top:50%;left:50%;transform:translate(-50%,-55%);text-align:center;z-index:10}
+#repCount{font-family:'Bebas Neue',cursive;font-size:110px;color:white;line-height:1;transition:transform .15s}
+#repCount.pulse{transform:scale(1.18)}
+.rep-lbl{font-size:10px;font-weight:700;letter-spacing:4px;color:rgba(255,255,255,0.35)}
+/* Phase badge */
+#phaseBadge{position:absolute;top:50%;left:50%;transform:translate(-50%, 42px);background:rgba(0,0,0,0.45);border-radius:20px;padding:4px 12px;font-size:11px;font-weight:700;letter-spacing:1px;z-index:10;color:rgba(255,255,255,0.5);transition:color .2s}
+#errorBanner{position:absolute;bottom:132px;left:12px;right:12px;border-radius:16px;padding:14px 18px;display:flex;align-items:center;gap:10px;opacity:0;transform:translateY(10px);transition:opacity .2s,transform .2s;z-index:10;border:1px solid transparent}
+#errorBanner.visible{opacity:1;transform:translateY(0)}
+#errorMsg{font-family:'Bebas Neue',cursive;font-size:20px;letter-spacing:2px;flex:1;color:white;text-align:center}
+.session-bottom{position:absolute;bottom:0;left:0;right:0;padding:12px 14px max(env(safe-area-inset-bottom,18px),18px);display:flex;align-items:center;gap:9px;background:rgba(8,10,15,0.75);backdrop-filter:blur(16px);z-index:10}
+.set-badge{text-align:center;min-width:38px}.set-badge-lbl{font-size:8px;font-weight:700;letter-spacing:2px;color:rgba(255,255,255,0.32)}.set-badge-num{font-family:'Bebas Neue',cursive;font-size:24px}
+.end-set-btn{flex:1;background:linear-gradient(135deg,var(--cyan),var(--secondary));color:#080A0F;border:none;border-radius:14px;padding:14px;font-family:'Bebas Neue',cursive;font-size:15px;letter-spacing:1px;cursor:pointer;transition:opacity .2s,transform .15s}
+.end-set-btn:hover{opacity:.9}.end-set-btn:active{transform:scale(0.97)}
+.icon-btn{background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:8px;color:white;font-size:16px;cursor:pointer;width:36px;height:36px;display:flex;align-items:center;justify-content:center}
+.icon-btn:hover{background:rgba(255,255,255,0.2)}
+
+/* CALIBRATION OVERLAY */
+#calibOverlay{position:absolute;inset:0;z-index:20;background:rgba(0,0,0,0.78);display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:40px}
+.calib-title{font-family:'Bebas Neue',cursive;font-size:30px;letter-spacing:2px;text-align:center}
+.calib-sub{font-size:14px;color:rgba(255,255,255,0.6);text-align:center;line-height:1.6}
+.calib-bar-wrap{width:200px;height:6px;background:rgba(255,255,255,0.15);border-radius:3px;overflow:hidden}
+#calibBar{height:100%;width:0;background:linear-gradient(90deg,var(--cyan),var(--secondary));border-radius:3px;transition:width .1s}
+#calibCountdown{font-family:'Syne',sans-serif;font-size:36px;font-weight:900;color:var(--cyan)}
+
+/* SUMMARY */
+#summaryScreen{background:var(--bg);align-items:center;padding-top:max(env(safe-area-inset-top,20px),20px);padding-bottom:max(env(safe-area-inset-bottom,20px),20px)}
+.summary-inner{width:100%;max-width:460px;padding:0 16px}
+.summary-header{text-align:center;padding:10px 0 18px}
+#summaryTitle{font-family:'Bebas Neue',cursive;font-size:28px;letter-spacing:2px}
+#summaryReps{color:rgba(255,255,255,0.36);font-size:13px;margin-top:4px}
+.big-score-wrap{display:flex;justify-content:center;margin-bottom:8px;position:relative}
+.big-score-wrap svg{transform:rotate(-90deg)}
+#bigRingArc{fill:none;stroke-width:10;stroke-linecap:round;transition:stroke-dashoffset .6s,stroke .4s}
+.big-score-center{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+#summaryScore{font-family:'Bebas Neue',cursive;font-size:52px;line-height:1}
+#summaryLabel{font-size:14px;font-weight:700;text-align:center;margin-bottom:10px}
+
+/* Risk badge */
+.risk-badge{display:flex;align-items:center;justify-content:center;gap:8px;border:1px solid;border-radius:14px;padding:10px 16px;margin-bottom:16px}
+.risk-val{font-family:'Syne',sans-serif;font-size:24px;font-weight:900}
+.risk-badge-label{font-size:12px;color:rgba(255,255,255,0.55)}
+#riskLabel{font-size:12px;font-weight:700;text-align:center;margin-bottom:14px}
+
+.summary-card{background:var(--sf);border:1px solid var(--bd);border-radius:18px;padding:16px;margin-bottom:10px}
+.sc-title{color:rgba(255,255,255,0.36);font-size:11px;font-weight:700;letter-spacing:1.3px;text-transform:uppercase;margin-bottom:13px}
+.sc-subtitle{color:rgba(255,255,255,0.36);font-size:11px;font-weight:700;letter-spacing:1.3px;text-transform:uppercase;margin:13px 0 7px}
+#repChart{display:flex;align-items:flex-end;gap:5px;height:82px}
+
+/* REPLAY */
+.rv-player{background:#000;border-radius:12px;overflow:hidden;margin-bottom:10px;border:1px solid rgba(255,255,255,0.07)}
+.rv-controls{display:flex;align-items:center;gap:9px;padding:9px 11px;background:rgba(255,255,255,0.04)}
+.rv-play-btn{width:32px;height:32px;background:var(--cyan);color:#000;border:none;border-radius:50%;font-size:12px;font-weight:900;cursor:pointer;flex-shrink:0}
+.rv-bar-wrap{flex:1;position:relative;cursor:pointer;padding:9px 0}
+.rv-bar-bg{height:4px;background:rgba(255,255,255,0.14);border-radius:2px;overflow:visible;position:relative}
+.rv-bar-fill{height:100%;background:var(--cyan);border-radius:2px;transition:width .1s;pointer-events:none}
+.tl-dot{position:absolute;top:50%;transform:translate(-50%,-50%);width:10px;height:10px;border-radius:50%;cursor:pointer;z-index:2;border:2px solid rgba(0,0,0,0.5);transition:transform .15s}
+.tl-dot:hover{transform:translate(-50%,-50%) scale(1.7)}
+.rv-time{font-size:11px;font-weight:700;color:rgba(255,255,255,0.38);min-width:26px;text-align:right;flex-shrink:0}
+.rv-legend{display:flex;align-items:center;gap:10px;font-size:12px;color:rgba(255,255,255,0.45);margin-bottom:12px}
+.rv-ldot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.ev-list{display:flex;flex-direction:column;gap:5px}
+.ev-row{display:flex;align-items:center;gap:9px;padding:9px 11px;background:rgba(255,255,255,0.04);border-radius:9px;cursor:pointer;transition:background .15s;border:1px solid transparent}
+.ev-row:hover{background:rgba(255,255,255,0.09);border-color:rgba(255,255,255,0.09)}
+.ev-ts{font-size:11px;font-weight:700;color:rgba(255,255,255,0.32);flex-shrink:0}
+
+.summary-cta{display:flex;gap:9px;margin-top:8px}
+.sec-btn{flex:1;padding:15px;background:var(--sf);border:1px solid var(--bd);border-radius:14px;color:white;cursor:pointer;font-family:'Bebas Neue',cursive;font-size:17px;letter-spacing:1px}
+.sec-btn:hover{opacity:.8}
+#summaryPriBtn{flex:1;padding:15px;border:none;border-radius:14px;color:#080A0F;cursor:pointer;font-family:'Bebas Neue',cursive;font-size:17px;letter-spacing:1px}
+.dl-btn{width:100%;margin-top:8px;padding:12px;background:rgba(0,229,255,0.07);border:1px solid rgba(0,229,255,0.22);border-radius:11px;color:var(--cyan);font-size:13px;font-weight:700;cursor:pointer;font-family:'DM Sans',sans-serif;display:none}
+.dl-btn:hover{background:rgba(0,229,255,0.14)}
+.dl-log-btn{width:100%;margin-top:6px;padding:10px;background:transparent;border:1px solid rgba(255,255,255,0.1);border-radius:11px;color:rgba(255,255,255,0.4);font-size:12px;cursor:pointer;font-family:'DM Sans',sans-serif}
+.dl-log-btn:hover{color:white;border-color:rgba(255,255,255,0.25)}
+
+/* ── COACH CHAT ── */
+.quick-q{background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:20px;padding:6px 12px;color:rgba(255,255,255,0.65);font-size:11px;cursor:pointer;font-family:'DM Sans',sans-serif;transition:all .15s;white-space:nowrap}
+.quick-q:hover{background:rgba(0,255,178,0.1);border-color:rgba(0,255,178,0.3);color:var(--cyan)}
+.chat-msg{display:flex;gap:8px;align-items:flex-start}
+.chat-msg.user{flex-direction:row-reverse}
+.chat-bubble{max-width:85%;padding:10px 13px;border-radius:14px;font-size:13px;line-height:1.5}
+.chat-msg.user .chat-bubble{background:linear-gradient(135deg,rgba(0,255,178,0.15),rgba(0,201,255,0.15));border:1px solid rgba(0,255,178,0.2);color:white;border-radius:14px 14px 4px 14px}
+.chat-msg.ai .chat-bubble{background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);color:rgba(255,255,255,0.85);border-radius:14px 14px 14px 4px}
+.chat-avatar{width:28px;height:28px;border-radius:8px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:14px}
+.chat-msg.ai .chat-avatar{background:linear-gradient(135deg,var(--cyan),var(--secondary))}
+.chat-msg.user .chat-avatar{background:rgba(255,255,255,0.1)}
+.chat-typing{display:flex;gap:4px;align-items:center;padding:10px 13px}
+.chat-typing span{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,0.4);animation:typing .9s ease-in-out infinite}
+.chat-typing span:nth-child(2){animation-delay:.2s}
+.chat-typing span:nth-child(3){animation-delay:.4s}
+@keyframes typing{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-6px)}}
+#chatMessages::-webkit-scrollbar{width:3px}
+#chatMessages::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.15);border-radius:2px}
+</style>
+</head>
+<body>
+
+<!-- LOADING -->
+<div id="loadingOverlay">
+  <div style="position:relative;margin-bottom:8px">
+    <div style="position:absolute;inset:-28px;border-radius:50%;border:1px solid rgba(0,255,178,0.2);animation:kpulse 2s ease-out infinite"></div>
+    <div style="position:absolute;inset:-28px;border-radius:50%;border:1px solid rgba(0,255,178,0.1);animation:kpulse 2s ease-out .7s infinite"></div>
+    <div style="width:80px;height:80px;border-radius:24px;background:linear-gradient(135deg,#00FFB2,#00C9FF);display:flex;align-items:center;justify-content:center;font-family:'Bebas Neue',cursive;font-size:44px;color:#080A0F;box-shadow:0 0 40px rgba(0,255,178,0.3)">K</div>
+  </div>
+  <div class="logo">KIN<span>EXA</span></div>
+  <div style="font-size:11px;color:rgba(255,255,255,0.25);letter-spacing:3px;margin-top:-10px;margin-bottom:8px">YOUR PERSONAL COACH</div>
+  <div class="loading-bar"><div class="lfill"></div></div>
+  <div class="status" id="status">Initialisation MediaPipe...</div>
+  <div style="color:rgba(255,255,255,0.2);font-size:12px;margin-top:6px">Chrome ou Edge · Caméra requise</div>
+  <style>@keyframes kpulse{0%{transform:scale(1);opacity:1}100%{transform:scale(2.2);opacity:0}}</style>
+</div>
+
+<!-- SAVING -->
+<div id="savingOverlay">
+  <div class="spin"></div>
+  <div style="font-family:Syne,sans-serif;font-size:17px;font-weight:700">Préparation du replay...</div>
+  <div style="color:rgba(255,255,255,0.4);font-size:13px;margin-top:4px">Quelques secondes</div>
+</div>
+
+<!-- HOME -->
+<div class="screen" id="homeScreen" style="display:none">
+  <div class="home-scroll">
+    <div class="home-top">
+      <div style="font-family:'Bebas Neue',cursive;font-size:44px;letter-spacing:5px;color:white">KIN<span style="color:var(--cyan)">EXA</span></div>
+      <div class="home-sub" style="font-size:11px;letter-spacing:2px;text-transform:uppercase">AI Form Coach · Calibration personnalisée</div>
+    </div>
+    <div class="earphones-banner">
+      <span style="font-size:26px;flex-shrink:0">🎧</span>
+      <div>
+        <div class="earphones-title">Mets tes écouteurs</div>
+        <div class="earphones-sub">CoachAI te corrige vocalement en temps réel pendant l'effort.</div>
+      </div>
+    </div>
+    <div class="section-label">Choisis un exercice</div>
+    <div class="ex-grid">
+      <div class="ex-card" onclick="selectExercise('squat')"><div class="ex-inner" style="background:linear-gradient(135deg,#00FFB2,#00C9FF)"><div class="ex-icon">🏋️</div><div><div class="ex-name">Squat</div><div class="ex-diff"><div class="ex-dot"></div><div class="ex-dot off"></div><div class="ex-dot off"></div></div></div></div></div>
+      <div class="ex-card" onclick="selectExercise('pushup')"><div class="ex-inner" style="background:linear-gradient(135deg,#00C9FF,#0080aa)"><div class="ex-icon">💪</div><div><div class="ex-name">Pompes</div><div class="ex-diff"><div class="ex-dot"></div><div class="ex-dot off"></div><div class="ex-dot off"></div></div></div></div></div>
+      <div class="ex-card" onclick="selectExercise('lunge')" style="grid-column:1/-1"><div class="ex-inner" style="background:linear-gradient(135deg,#FF8C42,#cc5e1a);aspect-ratio:auto;height:76px;flex-direction:row;align-items:center;gap:12px"><div class="ex-icon">🦵</div><div><div class="ex-name">Fentes</div><div class="ex-diff"><div class="ex-dot"></div><div class="ex-dot"></div><div class="ex-dot off"></div></div></div></div></div>
+    </div>
+    <div class="info-badge">
+      <strong>Calibration personnalisée</strong> — chaque session démarre par 4 s de calibration pour adapter les seuils à ta morphologie.<br><br>
+      <strong>Requis :</strong> Chrome · Caméra · Bonne luminosité · 🎧 Écouteurs recommandés
+    </div>
+    <div style="height:28px"></div>
+  </div>
+</div>
+
+<!-- SETUP -->
+<div class="screen" id="setupScreen" style="display:none">
+  <div class="setup-box">
+    <div class="setup-big-icon">🏋️</div>
+    <div id="setupName">Squat</div>
+    <div class="setup-item" id="setupCamera">📷</div>
+    <div class="setup-item" id="setupTip">💡</div>
+    <div class="setup-item" style="background:rgba(0,229,255,0.06);border:1px solid rgba(0,229,255,0.2)">
+      <strong style="color:var(--cyan);display:block;margin-bottom:3px">📐 Calibration auto — 4 secondes</strong>
+      <span style="font-size:12px;color:rgba(255,255,255,0.62)">Reste en position de départ sans bouger. CoachAI adapte les seuils à ta morphologie.</span>
+    </div>
+    <div class="setup-item" style="background:rgba(255,220,0,0.07);border:1px solid rgba(255,220,0,0.25);display:flex;align-items:flex-start;gap:10px">
+      <span style="font-size:18px;flex-shrink:0">🎧</span>
+      <div><strong style="color:#FFE066;display:block;margin-bottom:2px">Mets tes écouteurs maintenant</strong><span style="font-size:12px;color:rgba(255,255,255,0.62)">Les corrections vocales sont essentielles pour progresser en temps réel.</span></div>
+    </div>
+    <div id="setupProgress" style="display:none;background:rgba(255,255,255,0.04);border-radius:11px;padding:12px 14px;margin-bottom:10px"></div>
+    <button class="start-btn" onclick="startSession()">Démarrer · calibration + session 📹</button>
+    <div class="back-link" onclick="document.getElementById('setupScreen').style.display='none';document.getElementById('homeScreen').style.display='flex'">← Retour</div>
+  </div>
+</div>
+
+<!-- SESSION -->
+<div class="screen" id="sessionScreen" style="display:none;position:fixed">
+  <div id="videoWrapper">
+    <video id="video" playsinline muted></video>
+    <canvas id="liveOverlay"></canvas>
+    <div class="grad-top"></div><div class="grad-bot"></div>
+    <div class="rec-dot"><div class="rec-pulse"></div><div class="rec-label">REC</div></div>
+
+    <!-- Calibration overlay (shows for first 4 s) -->
+    <div id="calibOverlay">
+      <div class="calib-title">📐 Calibration</div>
+      <div class="calib-sub">Reste en position de départ,<br>immobile, pendant <strong>4 secondes</strong></div>
+      <div id="calibCountdown" style="font-family:'Bebas Neue',cursive;font-size:72px;color:var(--cyan);line-height:1">4</div>
+      <div class="calib-bar-wrap"><div id="calibBar"></div></div>
+      <div id="calibStatus" style="font-size:13px;color:rgba(255,255,255,0.5)">Mesure de ta morphologie...</div>
+    </div>
+
+    <div class="session-top">
+      <button class="close-x" onclick="endSet()">✕</button>
+      <div><div id="sessionExName">🏋️ Squat</div><div id="sessionTimer">00:00</div></div>
+      <div class="score-ring-wrap">
+        <svg width="60" height="60" viewBox="0 0 60 60"><circle class="score-bg" cx="30" cy="30" r="28"/><circle id="scoreRing" cx="30" cy="30" r="28"/></svg>
+        <div class="score-center"><span id="scoreVal">100</span></div>
+      </div>
+    </div>
+    <div class="conf-wrap"><div class="conf-track"><div id="confBar"></div></div><div id="confLabel" style="font-size:11px;font-weight:700;color:#FFC107">Chargement...</div></div>
+    <div class="rep-center">
+      <div id="repCount">0</div>
+      <div class="rep-lbl">REPS</div>
+    </div>
+    <div id="phaseBadge">–</div>
+    <div id="errorBanner"><span style="font-size:17px">⚠️</span><div id="errorMsg"></div></div>
+    <div class="session-bottom">
+      <div class="set-badge"><div class="set-badge-lbl">SÉRIE</div><div class="set-badge-num">1</div></div>
+      <button class="end-set-btn" onclick="endSet()">Terminer · voir replay 📹</button>
+      <button class="icon-btn" id="toggleSkBtn" onclick="toggleSkeleton()" title="Squelette">👁</button>
+      <button class="icon-btn" id="toggleVoiceBtn" onclick="toggleVoice()" title="Voix">🔊</button>
+    </div>
+  </div>
+</div>
+
+<!-- SUMMARY -->
+<div class="screen" id="summaryScreen" style="display:none">
+  <div class="summary-inner">
+    <div class="summary-header">
+      <div id="summaryTitle">🏋️ Squat</div>
+      <div id="summaryReps">0 répétitions</div>
+    </div>
+    <div class="big-score-wrap">
+      <svg width="148" height="148" viewBox="0 0 148 148">
+        <circle cx="74" cy="74" r="54" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="10"/>
+        <circle id="bigRingArc" cx="74" cy="74" r="54" stroke-dasharray="339.3" stroke-dashoffset="100"/>
+      </svg>
+      <div class="big-score-center"><div id="summaryScore">0</div></div>
+    </div>
+    <div id="summaryLabel">—</div>
+
+    <!-- Risk badge -->
+    <div class="risk-badge" id="riskBadge" style="background:rgba(0,230,118,0.08);border-color:rgba(0,230,118,0.3)">
+      <div>
+        <div class="risk-badge-label">Score de risque blessure</div>
+        <div class="risk-val" id="riskVal" style="font-family:'Bebas Neue',cursive;font-size:28px">0</div>
+      </div>
+    </div>
+    <div id="riskLabel" style="font-size:12px;font-weight:700;text-align:center;margin-bottom:14px">—</div>
+
+    <div class="summary-card">
+      <div class="sc-title">Score par répétition — clique pour revoir</div>
+      <div id="repChart"></div>
+    </div>
+    <div class="summary-card" id="replaySection">
+      <div class="sc-title">📹 Replay annoté</div>
+      <div style="color:rgba(255,255,255,0.28);font-size:13px;text-align:center;padding:16px 0">Préparation...</div>
+    </div>
+    <button class="dl-btn" id="dlBtn" onclick="downloadReplay()">⬇ Télécharger la vidéo replay</button>
+    <div id="historyCard" style="display:none" class="summary-card">
+      <div class="sc-title">📈 Ta progression — dernières sessions</div>
+      <div id="historyChart" style="display:flex;align-items:flex-end;gap:4px;height:60px;margin-top:4px"></div>
+    </div>
+    <button class="dl-log-btn" onclick="downloadLog()">⬇ Exporter le log JSON (ML)</button>
+    <!-- COACH CHAT BUTTON -->
+    <div id="coachChatCard" class="summary-card" style="background:linear-gradient(135deg,rgba(0,255,178,0.07),rgba(0,201,255,0.07));border-color:rgba(0,255,178,0.2)">
+      <div style="display:flex;align-items:center;gap:12px;cursor:pointer" onclick="toggleCoachChat()">
+        <div style="width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,var(--cyan),var(--secondary));display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">🤖</div>
+        <div style="flex:1">
+          <div style="font-family:'Bebas Neue',cursive;font-size:18px;letter-spacing:1px;color:var(--cyan)">COACH IA</div>
+          <div style="font-size:12px;color:rgba(255,255,255,0.45);margin-top:1px">Pose tes questions sur ta session</div>
+        </div>
+        <div id="chatToggleIcon" style="font-size:18px;color:rgba(255,255,255,0.35);transition:transform .2s">▼</div>
+      </div>
+      <!-- Chat panel -->
+      <div id="chatPanel" style="display:none;margin-top:14px;border-top:1px solid rgba(255,255,255,0.07);padding-top:14px">
+        <div id="chatMessages" style="display:flex;flex-direction:column;gap:10px;max-height:280px;overflow-y:auto;margin-bottom:12px;padding-right:4px">
+          <!-- Messages injected here -->
+        </div>
+        <div style="display:flex;gap:8px;align-items:flex-end">
+          <textarea id="chatInput" placeholder="Ex: Pourquoi mon genou rentre ?" rows="2"
+            style="flex:1;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:10px 12px;color:white;font-family:'DM Sans',sans-serif;font-size:13px;resize:none;outline:none;line-height:1.4"
+            onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat();}"></textarea>
+          <button onclick="sendChat()" id="chatSendBtn"
+            style="width:40px;height:40px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--cyan),var(--secondary));color:#080A0F;font-size:18px;cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;transition:opacity .15s">➤</button>
+        </div>
+        <!-- Quick questions -->
+        <div id="quickBtns" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">
+          <button class="quick-q" onclick="quickAsk('Analyse mes erreurs principales')">📊 Analyse mes erreurs</button>
+          <button class="quick-q" onclick="quickAsk('Quels exercices correctifs pour m\'améliorer ?')">💪 Exercices correctifs</button>
+          <button class="quick-q" onclick="quickAsk('Comment améliorer ma profondeur de squat ?')">⬇ Profondeur</button>
+          <button class="quick-q" onclick="quickAsk('Suis-je en risque de blessure ?')">⚠️ Risque blessure</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="summary-cta">
+      <button class="sec-btn" onclick="newSet()">Nouvelle série</button>
+      <button id="summaryPriBtn" onclick="goHome()">Terminer</button>
+    </div>
+    <div style="height:24px"></div>
+  </div>
+</div>
+
+<!-- second script removed — phase badge handled in module repEngine -->
+
+</body>
+</html>
